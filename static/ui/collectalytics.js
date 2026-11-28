@@ -209,11 +209,12 @@ export function attribution(items, answer, rejected = []) {
     const entry = others.get(row.adderId);
     entry.count += 1;
     entry[category] += 1;
+    entry.items.push({ ...item, category });
   }
   function other(id) {
     const person = people.get(id) || {};
     return { id, name: person.name || `User ${id}`, profileUrl: person.profileUrl || null,
-      count: 0, self: 0, recommended: 0, rejected: 0 };
+      count: 0, self: 0, recommended: 0, rejected: 0, items: [], rejectedItems: [] };
   }
   // Rejected submissions, by submitter where Civitai named one. Nothing is left out: the
   // owner's and collaborators' own are counted and reported apart from other accounts'.
@@ -227,6 +228,7 @@ export function attribution(items, answer, rejected = []) {
     if (row.source !== 'other') { rejections.fromInside += 1; continue; }
     if (!others.has(row.adderId)) others.set(row.adderId, other(row.adderId));
     others.get(row.adderId).rejected += 1;
+    others.get(row.adderId).rejectedItems.push(item);
     rejections.fromOthers += 1;
   }
   rejections.reasons = [...reasons].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
@@ -341,6 +343,7 @@ export function mountCollectalytics() {
     const token = ++state.loading;
     if (state.creatorTarget?.collectionId !== id) state.creatorTarget = null;
     state.selected = id;
+    state.submitterId = null;
     state.daysScrolled = false;
     state.categories = null;
     state.creatorKey = null;
@@ -514,7 +517,7 @@ export function mountCollectalytics() {
       legend.append(entry);
     }
     $('caAddersShare').replaceChildren(bar, legend);
-    renderRejections(summary, answer);
+    state.rejectionsLine = rejectionsLine(summary, answer);
     renderSubmitters(summary);
     $('caAddersCaveat').textContent = caveat(answer);
     // The day chart above fills in by category as batches arrive.
@@ -536,37 +539,70 @@ export function mountCollectalytics() {
     return !!state.rejections?.available && state.rejections.items.length > 0;
   }
 
-  function renderRejections(summary, answer) {
-    const block = $('caRejections');
-    const listed = state.rejections?.available;
-    block.classList.toggle('hidden', !listed);
-    if (!listed) return;
+  // One line under the ranking, where Civitai lists rejections: the overall acceptance rate,
+  // and the rejections the per-account listing cannot show. Reasons are on each item.
+  function rejectionsLine(summary, answer) {
+    if (!state.rejections?.available) return '';
     const { rejections, counts } = summary;
-    if (!rejections.total) {
-      $('caRejectionsNote').textContent = 'No rejected submissions.';
-      $('caRejectionReasons').replaceChildren();
-      return;
-    }
+    if (!rejections.total) return ' No rejected submissions.';
     const accepted = counts.recommended + counts.self;
     const decided = accepted + rejections.fromOthers + rejections.adderUnknown;
-    const sofar = !answer.complete ? ' so far' : '';
-    $('caRejectionsNote').textContent = `${number(rejections.total)} rejected${state.rejections.truncated ? ' (the newest 1,000 read)' : ''}. ` +
-      `${(accepted / (decided || 1) * 100).toFixed(1)}% of submissions from other accounts were accepted${sofar}.` +
-      (rejections.fromInside ? ` ${number(rejections.fromInside)} rejected item${rejections.fromInside === 1 ? ' was' : 's were'} added by ${answer.owned ? 'you' : 'the owner'} or a collaborator.` : '') +
-      (rejections.adderUnknown ? ` ${number(rejections.adderUnknown)} ha${rejections.adderUnknown === 1 ? 's' : 've'} no submitter yet.` : '') +
-      ' Rejected items that were deleted aren’t counted.';
-    $('caRejectionReasons').replaceChildren(...rejections.reasons.map(([reason, count]) => {
-      const entry = element('li');
-      entry.dataset.reason = reason;
-      entry.append(element('span', 'ca-share-name', REJECTION_REASONS[reason]), element('strong', '', number(count)));
-      return entry;
-    }));
+    return ` ${number(rejections.total)} rejected${state.rejections.truncated ? ' (the newest 1,000 read)' : ''}; ` +
+      `${(accepted / (decided || 1) * 100).toFixed(1)}% of submissions from other accounts were accepted${answer.complete ? '' : ' so far'}.` +
+      (rejections.fromInside ? ` ${number(rejections.fromInside)} rejected ${rejections.fromInside === 1 ? 'was' : 'were'} added by ${answer.owned ? 'you' : 'the owner'} or a collaborator.` : '') +
+      (rejections.adderUnknown ? ` ${number(rejections.adderUnknown)} rejected ha${rejections.adderUnknown === 1 ? 's' : 've'} no known submitter.` : '') +
+      ' Deleted rejections aren’t counted.';
+  }
+
+  // One account's items: what was accepted, marked as their own artwork or someone else's,
+  // and what was rejected with the reason. Newest added first; links to their profile.
+  function renderSubmitter(entry, withRejected) {
+    const box = $('caSubmitter');
+    box.classList.toggle('hidden', !entry);
+    if (!entry) { box.replaceChildren(); return; }
+    const head = element('div', 'ca-creator-head');
+    head.append(entry.profileUrl ? profileLink(`${entry.name} ↗`, entry.profileUrl) : element('strong', '', entry.name));
+    const decided = entry.count + entry.rejected;
+    head.append(element('span', '', `${number(entry.count)} accepted` +
+      (withRejected ? ` · ${number(entry.rejected)} rejected · ${(entry.count / (decided || 1) * 100).toFixed(0)}% accepted` : '')));
+    const parts = [head];
+    const newest = list => [...list].map(item => {
+      const added = item.addedAt ? new Date(item.addedAt) : null;
+      return { ...item, added: added && !Number.isNaN(added.getTime()) ? added : null };
+    }).sort((a, b) => (b.added?.getTime() ?? -Infinity) - (a.added?.getTime() ?? -Infinity));
+    const section = (title, items, decorate) => {
+      parts.push(element('h5', 'ca-submitter-section', `${title} · ${number(items.length)}`));
+      const grid = element('div', 'ca-thumbs');
+      grid.append(...newest(items).slice(0, CREATOR_THUMBS).map(decorate));
+      parts.push(grid);
+      if (items.length > CREATOR_THUMBS) parts.push(element('p', 'ca-empty', `And ${number(items.length - CREATOR_THUMBS)} older.`));
+    };
+    section('Accepted', entry.items, item => {
+      const link = thumb(item, true);
+      link.classList.add('ca-thumb-marked');
+      const mark = element('span', `ca-thumb-mark ca-cat-${item.category}`);
+      mark.title = item.category === 'self' ? 'Their own artwork' : 'Someone else’s artwork';
+      link.append(mark);
+      return link;
+    });
+    if (withRejected) {
+      section('Rejected', entry.rejectedItems, item => {
+        // Not in the collection, so it opens on Civitai rather than in the app.
+        const link = thumb(item, false, true);
+        link.classList.add('ca-thumb-rejected');
+        link.append(element('span', 'ca-thumb-caption', REJECTION_REASONS[item.rejectionReason] || REJECTION_REASONS.none));
+        return link;
+      });
+    }
+    box.replaceChildren(...parts);
   }
 
   // Other accounts as a small table: name, a bar split into their own artwork and others',
   // then each count beside its colour. Column headers stand in for a legend.
   function renderSubmitters(summary) {
     const { ranked } = summary;
+    // The account listed beside the table: the one chosen, or the top one.
+    if (!ranked.some(entry => entry.id === state.submitterId)) state.submitterId = ranked[0]?.id ?? null;
     const shown = state.allSubmitters ? ranked : ranked.slice(0, TOP_CREATORS);
     const withRejected = showsRejections();
     const columns = withRejected ? ['self', 'recommended', 'rejected'] : ['self', 'recommended'];
@@ -574,9 +610,9 @@ export function mountCollectalytics() {
     const max = Math.max(1, ...ranked.map(entry => entry.count + (withRejected ? entry.rejected : 0)));
     const top = ranked[0];
     const fromOthers = summary.counts.recommended + summary.counts.self;
-    $('caSubmittersNote').textContent = top
+    $('caSubmittersNote').textContent = (top
       ? `${number(summary.unique)} account${summary.unique === 1 ? '' : 's'}. ${top.name} added ${(top.count / (fromOthers || 1) * 100).toFixed(1)}% of the items from other accounts.`
-      : 'No items from other accounts among those checked.';
+      : 'No items from other accounts among those checked.') + (state.rejectionsLine || '');
     const head = element('div', 'ca-bar-row ca-submitter-row ca-submitter-head');
     head.setAttribute('aria-hidden', 'true');
     const headValues = element('span', 'ca-split-value');
@@ -584,8 +620,12 @@ export function mountCollectalytics() {
     if (withRejected) headValues.append(element('span', 'ca-split-part', 'Rejected'));
     head.append(element('span', 'ca-bar-name', 'Account'), element('span', ''), headValues);
     const rows = shown.map(entry => {
-      const row = element(entry.profileUrl ? 'a' : 'span', 'ca-bar-row ca-submitter-row');
-      if (entry.profileUrl) { row.href = entry.profileUrl; row.target = '_blank'; row.rel = 'noopener'; }
+      // Choosing a row lists that account's items beside the table.
+      const row = element('button', `ca-bar-row ca-submitter-row${entry.id === state.submitterId ? ' selected' : ''}`);
+      row.type = 'button';
+      row.dataset.adderId = String(entry.id);
+      row.setAttribute('aria-pressed', String(entry.id === state.submitterId));
+      row.addEventListener('click', () => { state.submitterId = entry.id; renderSubmitters(summary); });
       const rate = entry.count + entry.rejected ? ` · ${(entry.count / (entry.count + entry.rejected) * 100).toFixed(0)}% accepted` : '';
       row.title = `${entry.name}: ${number(entry.count)} added · ${number(entry.self)} their own artwork · ${number(entry.recommended)} someone else’s` +
         (withRejected ? ` · ${number(entry.rejected)} rejected${rate}` : '');
@@ -610,6 +650,7 @@ export function mountCollectalytics() {
       return row;
     });
     $('caSubmitters').replaceChildren(...(rows.length ? [head, ...rows] : []));
+    renderSubmitter(ranked.find(entry => entry.id === state.submitterId), withRejected);
     const button = $('caAllSubmitters');
     button.classList.toggle('hidden', ranked.length <= TOP_CREATORS);
     button.textContent = state.allSubmitters ? `Show top ${TOP_CREATORS}` : `Show all ${number(ranked.length)}`;
@@ -1224,7 +1265,7 @@ export function mountCollectalytics() {
     return wrap;
   }
 
-  function thumb(item, captioned = false) {
+  function thumb(item, captioned = false, external = false) {
     const link = element('a', 'ca-thumb');
     if (item.url) { link.href = item.url; link.target = '_blank'; link.rel = 'noopener'; }
     const added = item.added ? formatStamp(item.added) : 'unknown date';
@@ -1242,7 +1283,7 @@ export function mountCollectalytics() {
       link.append(element('span', 'ca-thumb-note', item.thumbHidden ? (item.nsfwLevel ? 'Hidden by your filters' : 'Not rated yet') : item.kind));
     }
     // Images open in the app's own detail dialog; Civitai stays a middle-click away.
-    if (item.kind === 'image' && item.thumbUrl && item.itemId) {
+    if (!external && item.kind === 'image' && item.thumbUrl && item.itemId) {
       link.addEventListener('click', event => {
         if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || !window.CivitaiShowDetails) return;
         event.preventDefault();

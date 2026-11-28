@@ -1764,7 +1764,10 @@ class Handler(BaseHTTPRequestHandler):
                     COLLECTALYTICS.forget(user_id, collection_id)
                     self.json_response({"error": "The signed-in account changed. Open the collection again."}, 409)
                     return
-                self.json_response(answer)
+                # The same still rules as the accepted items.
+                hidden_creators, hidden_images = hidden_preferences()
+                self.json_response(with_visible_thumbs(answer, HISTORY.visible_levels,
+                                                       hidden_creators, hidden_images))
             except PermissionError as error: self.json_response({"error": str(error)}, 401)
             except NotListed as error: self.json_response({"error": str(error)}, 404)
             except Exception as error: self.internal_error("Collectalytics rejections", error)

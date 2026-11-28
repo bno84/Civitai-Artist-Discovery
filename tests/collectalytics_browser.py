@@ -104,7 +104,9 @@ adder_state = {"checked": 0}
 # and one Civitai names nobody for, without a reason.
 REJECTED = [{"collectionItemId": 9800 + n, "kind": "image", "mediaType": "video", "itemId": 7800 + n,
              "addedAt": (NOW - timedelta(hours=10 + n)).isoformat().replace("+00:00", "Z"),
-             "creatorId": creator, "creator": f"Composer{creator - 100}", "rejectionReason": reason}
+             "creatorId": creator, "creator": f"Composer{creator - 100}", "rejectionReason": reason,
+             "nsfwLevel": 1, "url": f"https://civitai.red/images/{7800 + n}",
+             "thumbUrl": f"https://image.civitai.com/ca/{7800 + n}.jpeg"}
             for n, (creator, reason) in enumerate([(150, "Duplicate"), (100, "OffTopic"), (151, "Quality"), (152, None)])]
 REJECTED_ADDERS = [{"collectionItemId": 9800, "adderId": 77, "source": "other"},
                    {"collectionItemId": 9801, "adderId": 100, "source": "other"},
@@ -414,7 +416,7 @@ try:
         others = [row for row in ADDERS if row["source"] == "other"]
         assert texts(page, "#caSubmitters .ca-submitter-head .ca-split-part") == ["Theirs", "Others’", "Rejected"]
         assert page.locator("#caSubmitters .ca-submitter-head .ca-bar-name").text_content() == "Account"
-        rows = page.eval_on_selector_all("#caSubmitters a.ca-submitter-row", """rows => rows.map(row => [
+        rows = page.eval_on_selector_all("#caSubmitters button.ca-submitter-row", """rows => rows.map(row => [
             row.querySelector('.ca-bar-name').textContent,
             [...row.querySelectorAll('.ca-split-track .ca-bar-fill')].map(fill => [...fill.classList].find(name => name.startsWith('ca-cat-')).slice(7)),
             [...row.querySelectorAll('.ca-split-part')].map(part => [part.dataset.category, part.textContent])])""")
@@ -429,18 +431,43 @@ try:
             name: (["self", "rejected"] if name == "Composer0" else ["self"],
                    [["self", str(count)], ["recommended", ""], ["rejected", "1" if name == "Composer0" else ""]])
             for name, count in own_by_name.items()}, rows
-        # Rejected submissions: how many, how many from other accounts were accepted, what
-        # the owner's own and the unnamed ones are, and the reasons. Nothing is left out.
+        # One line under the ranking: how many were rejected, the share of other accounts'
+        # submissions accepted, and the rejections the per-account listing can't show. The
+        # reasons are on each rejected item instead of a separate breakdown.
         assert requests["rejections"][0] == {"id": [str(FOCUS)]}, requests["rejections"]
-        note = page.locator("#caRejectionsNote").text_content()
+        note = page.locator("#caSubmittersNote").text_content()
         others_accepted = len(others)
-        assert note == (f"4 rejected. {others_accepted / (others_accepted + 3) * 100:.1f}% of submissions from other accounts were accepted. "
-                        "1 rejected item was added by you or a collaborator. 1 has no submitter yet. "
-                        "Rejected items that were deleted aren’t counted."), note
-        reasons = page.eval_on_selector_all("#caRejectionReasons li", "items => items.map(item => [item.dataset.reason, item.textContent])")
-        assert reasons == [["Duplicate", "Duplicate1"], ["none", "No reason given1"], ["OffTopic", "Off topic1"], ["Quality", "Quality1"]], reasons
-        assert page.locator("#caRejections").is_visible()
-        assert page.locator("#caSubmitters a.ca-submitter-row").first.get_attribute("href") == "https://civitai.red/user/Friend"
+        assert note.endswith(f" 4 rejected; {others_accepted / (others_accepted + 3) * 100:.1f}% of submissions from other accounts were accepted. "
+                             "1 rejected was added by you or a collaborator. 1 rejected has no known submitter. "
+                             "Deleted rejections aren’t counted."), note
+        assert page.locator("#caRejections, #caRejectionReasons").count() == 0
+        # Rows choose whose items are listed beside the table, starting with the top account;
+        # the profile link moved into that listing.
+        detail = page.locator("#caSubmitter")
+        assert detail.is_visible() and page.locator("#caSubmitters button.ca-submitter-row").first.get_attribute("aria-pressed") == "true"
+        assert detail.locator(".ca-creator-head a").get_attribute("href") == "https://civitai.red/user/Friend"
+        assert detail.locator(".ca-creator-head span").text_content() == "6 accepted · 1 rejected · 86% accepted"
+        assert texts(page, "#caSubmitter .ca-submitter-section") == ["Accepted · 6", "Rejected · 1"]
+        sections = page.eval_on_selector_all("#caSubmitter .ca-thumbs", "grids => grids.map(grid => grid.querySelectorAll('.ca-thumb').length)")
+        assert sections == [6, 1], sections
+        assert page.locator("#caSubmitter .ca-thumb-mark.ca-cat-recommended").count() == 6
+        assert page.locator("#caSubmitter .ca-thumb-rejected .ca-thumb-caption").text_content() == "Duplicate"
+        assert page.locator("#caSubmitter .ca-thumb-rejected").get_attribute("href") == "https://civitai.red/images/7800"
+        # 2:1 beside the table on a wide window.
+        layout = page.evaluate("""() => ['.ca-submitters-main', '#caSubmitter'].map(selector => {
+            const box = document.querySelector(selector).getBoundingClientRect(); return [Math.round(box.left), Math.round(box.width), Math.round(box.top)]; })""")
+        assert layout[1][0] > layout[0][0] + layout[0][1] and 1.7 < layout[0][1] / layout[1][1] < 2.3, layout
+        # Choosing another account lists theirs instead, without leaving the app.
+        page.locator("#caSubmitters button.ca-submitter-row", has_text="Composer0").click()
+        page.wait_for_function("() => document.querySelector('#caSubmitter .ca-creator-head a')?.textContent === 'Composer0 ↗'")
+        assert len(context.pages) == 1
+        assert page.locator("#caSubmitters button.ca-submitter-row[aria-pressed=true] .ca-bar-name").text_content() == "Composer0"
+        assert page.locator("#caSubmitter .ca-thumb-mark.ca-cat-self").count() == 2
+        # The chosen row keeps its colours.
+        assert page.evaluate("""() => { const row = document.querySelector('#caSubmitters button.ca-submitter-row[aria-pressed=true]');
+            return getComputedStyle(row.querySelector('.ca-bar-fill.ca-cat-self')).backgroundColor ===
+                   getComputedStyle(row.querySelector('.ca-swatch.ca-cat-self')).backgroundColor; }""")
+        assert page.locator("#caSubmitter .ca-thumb-rejected .ca-thumb-caption").text_content() == "Off topic"
         # One swatch per count shown: each account's accepted part, plus Friend's and Composer0's rejection.
         assert page.locator("#caSubmitters .ca-split-part .ca-swatch").count() == len(rows) + 2
         # Text stays in the text colour on the panel; only the swatches and bars carry the split.
@@ -588,9 +615,9 @@ try:
                                   ["self", "Self-submitted by the artist", "1"]], followed_share
         page.wait_for_function("() => document.querySelector('#caDaysLegend li')?.textContent === 'Added by Curator'")
         # One item each, so by name.
-        assert texts(page, "#caSubmitters a.ca-submitter-row .ca-bar-name") == sorted(["Friend", ITEMS[2]["creator"]]), texts(page, "#caSubmitters .ca-bar-name")
+        assert texts(page, "#caSubmitters button.ca-submitter-row .ca-bar-name") == sorted(["Friend", ITEMS[2]["creator"]]), texts(page, "#caSubmitters .ca-bar-name")
         # Civitai lists rejections only to the owner and managers: none here, and no column.
-        assert page.locator("#caRejections").is_hidden()
+        assert "rejected" not in page.locator("#caSubmittersNote").text_content()
         assert texts(page, "#caSubmitters .ca-submitter-head .ca-split-part") == ["Theirs", "Others’"]
         # Where Civitai tells this account nothing, the panel says so and the chart stays blue.
         followed_state["available"] = False

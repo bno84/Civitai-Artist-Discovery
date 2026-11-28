@@ -614,6 +614,9 @@ with patch.object(server, "COLLECTALYTICS", stats), \
         assert status == 200 and rejected["available"] is True and rejected["truncated"] is False, rejected
         assert [(item["itemId"], item["rejectionReason"]) for item in rejected["items"]] == [
             (41, "Duplicate"), (42, "OffTopic"), (43, None)], rejected
+        # With stills, held to the reader's levels and hidden lists like the accepted ones.
+        assert all(item["thumbUrl"] for item in rejected["items"]), rejected
+        assert rejected["items"][0]["url"] == "https://civitai.red/images/41", rejected
         assert [payload.get("cursor") for name, payload in FakeClient.calls
                 if name == "collection.getAllCollectionItems"] == [None, "1"], FakeClient.calls
         # Kept like a read; refresh reads again.

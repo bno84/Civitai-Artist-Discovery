@@ -506,7 +506,8 @@ class Collectalytics:
                 answer = {"available": True, "items": [
                     {key: item.get(key) for key in (
                         "collectionItemId", "kind", "mediaType", "itemId", "addedAt",
-                        "creatorId", "creator", "rejectionReason")} for item in items],
+                        "creatorId", "creator", "profileUrl", "name", "nsfwLevel", "url",
+                        "thumbUrl", "duration", "rejectionReason")} for item in items],
                     "pages": pages, "truncated": truncated}
             except CivitaiHTTPError as error:
                 if error.status != 403:

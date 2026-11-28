@@ -199,7 +199,6 @@ textarea.ca-input { resize: vertical; line-height: 1.5; }
 .ca-adders-part { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; align-content: start; margin-top: 8px; }
 .ca-adders-part h4 { margin: 0; font-size: 14px; }
 .ca-adders-part .ca-bars { max-height: 520px; }
-a.ca-submitter-row { text-decoration: none; }
 .ca-caveat { margin-top: 2px; }
 #caAddersNote.error { color: var(--danger-text); }
 .ca-tooltip-part { display: flex; align-items: center; gap: 6px; color: var(--muted); }
@@ -220,9 +219,7 @@ a.ca-submitter-row { text-decoration: none; }
 .ca-cat-rejected, .ca-split-track .ca-bar-fill.ca-cat-rejected { background: transparent; box-shadow: inset 0 0 0 1.5px var(--danger-text); }
 .with-rejected .ca-submitter-row { grid-template-columns: minmax(90px, 220px) minmax(60px, 1fr) 188px; }
 .with-rejected .ca-split-value { grid-template-columns: repeat(3, 60px); }
-.ca-rejections { display: grid; gap: 4px; margin-bottom: 10px; }
-.ca-rejections h4 { margin: 0; font-size: 14px; }
-.ca-reasons strong { font-variant-numeric: tabular-nums; }
+
 .ca-split-part { display: inline-flex; align-items: center; gap: 5px; }
 .ca-split-part .ca-swatch { width: 9px; height: 9px; border-radius: 2px; }
 
@@ -238,3 +235,23 @@ a.ca-submitter-row { text-decoration: none; }
   .with-rejected .ca-submitter-row { grid-template-columns: minmax(70px, 120px) minmax(30px, 1fr) 150px; }
   .with-rejected .ca-split-value { grid-template-columns: repeat(3, 50px); }
 }
+
+/* The ranking and the chosen account's items side by side, 2:1, on wide windows. */
+.ca-submitters-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; align-items: start; }
+@media (min-width: 1100px) { .ca-submitters-layout { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); } }
+.ca-submitters-main { min-width: 0; display: grid; gap: 6px; align-content: start; }
+.ca-submitter-detail { min-width: 0; display: grid; gap: 8px; align-content: start; padding-left: 20px; border-left: 1px solid var(--line); }
+@media (max-width: 1099px) { .ca-submitter-detail { padding-left: 0; border-left: 0; } }
+.ca-submitter-detail .ca-creator-head a { color: var(--text); font-size: 16px; font-weight: 700; text-decoration: none; }
+.ca-submitter-detail .ca-creator-head a:hover { color: var(--accent); }
+.ca-submitter-section { margin: 6px 0 0; font-size: 13px; color: var(--muted); font-weight: 600; }
+.ca-submitter-detail .ca-thumbs { grid-template-columns: repeat(auto-fill, minmax(72px, 1fr)); }
+.ca-submitter-row { text-align: left; }
+/* Which kind of accepted item, as a corner swatch; rejected stills are dimmed. */
+.ca-thumb-marked { position: relative; }
+.ca-thumb-mark { position: absolute; top: 4px; left: 4px; width: 10px; height: 10px; border-radius: 2px; box-shadow: 0 0 0 1.5px var(--panel); }
+.ca-thumb-rejected img { opacity: .55; }
+/* A chosen row keeps its colours; only its background marks it. */
+.ca-bar-row.ca-submitter-row.selected .ca-bar-fill.ca-cat-self { background: var(--ca-self); }
+.ca-bar-row.ca-submitter-row.selected .ca-bar-fill.ca-cat-recommended { background: var(--ca-recommended); }
+.ca-bar-row.ca-submitter-row.selected .ca-bar-fill.ca-cat-rejected { background: transparent; }
