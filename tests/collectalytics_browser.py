@@ -9,6 +9,9 @@ HTML put on the clipboard, edits kept per collection, and signing out. The revie
 of an owned collection: 3:4 stills, oldest first, who submitted each item, whether each
 creator is new to the collection, an unrated still, accepting in a dialog that shows the
 exact comment first, editing that comment there, and no queue read for a followed collection.
+Who added the items: the share bar with unknown and unchecked items shown, checking more,
+other accounts ranked, own work against someone else's, per month, and the caveat that
+none of it is called an accepted submission.
 """
 import test_safety  # Fail closed before any test network request.
 
@@ -71,10 +74,65 @@ REVIEW = {"collection": COLLECTIONS[0], "pages": 1, "truncated": False, "accepts
                     {**item(42, 51, 5, hidden=True), "collectionItemId": 9942, "nsfwLevel": 0,
                      "submitterId": None, "submitter": None, "submitterProfileUrl": None}]}
 
+# Who added the items. By position: the owner, a collaborator, Friend recommending someone
+# else's work, the creator adding their own, and one Civitai names nobody for. Each call
+# answers a batch of 10, and a round is 20: the page reads two batches, then waits for
+# "Check more".
+SOURCES = ["owner", "collaborator", "other", "other", "unknown"]
+
+
+def adder(index, row):
+    kind = SOURCES[index % 5]
+    adder_id = {"owner": 7, "collaborator": 9, "unknown": None}.get(kind)
+    if adder_id is None and kind == "other":
+        adder_id = 77 if index % 5 == 2 else row["creatorId"]
+    return {"collectionItemId": row["collectionItemId"], "adderId": adder_id, "source": kind}
+
+
+ADDERS = [adder(index, row) for index, row in enumerate(ITEMS)]
+PEOPLE = [{"id": 7, "name": "Owner", "profileUrl": "https://civitai.red/user/Owner", "role": None},
+          {"id": 9, "name": "Helper", "profileUrl": "https://civitai.red/user/Helper", "role": "Manager"},
+          {"id": 77, "name": "Friend", "profileUrl": "https://civitai.red/user/Friend", "role": None}] + [
+          {"id": row["creatorId"], "name": row["creator"], "profileUrl": row["profileUrl"], "role": None}
+          for row in {row["creatorId"]: row for row in ITEMS}.values()]
+
+
+adder_state = {"checked": 0}
+
+
+# A followed collection, owned by Curator (9): its owner, Friend's pick and a self-submission.
+# Switched to unavailable, Civitai names nobody to this account.
+FOLLOWED_ADDERS = [{"collectionItemId": ITEMS[0]["collectionItemId"], "adderId": 9, "source": "owner"},
+                   {"collectionItemId": ITEMS[1]["collectionItemId"], "adderId": 77, "source": "other"},
+                   {"collectionItemId": ITEMS[2]["collectionItemId"], "adderId": ITEMS[2]["creatorId"], "source": "other"}]
+followed_state = {"available": True}
+
+
+def adders_answer(query):
+    if query["id"] == [str(FOLLOWED)]:
+        available = followed_state["available"]
+        return {"collectionId": FOLLOWED, "write": "Review", "owned": False, "ownerName": "Curator",
+                "available": available, "ownerId": 9, "collaborators": 0, "items": 3, "images": 3,
+                "checked": 3, "complete": True, "chunk": 10, "round": 20,
+                "adders": FOLLOWED_ADDERS if available else [{**row, "adderId": None, "source": "unknown"} for row in FOLLOWED_ADDERS],
+                "people": PEOPLE, "error": None, "fetchedAt": NOW.isoformat()}
+    if query.get("refresh") == ["1"]:
+        adder_state["checked"] = 0
+    if query.get("more") == ["1"] or not adder_state["checked"]:
+        adder_state["checked"] = min(len(ITEMS), adder_state["checked"] + 10)
+    count = adder_state["checked"]
+    return {"collectionId": FOCUS, "write": "Review", "owned": True, "ownerName": "Owner", "available": True,
+            "ownerId": 7, "collaborators": 1,
+            "items": len(ITEMS), "images": len(ITEMS), "checked": count,
+            "complete": count >= len(ITEMS), "chunk": 10, "round": 20, "adders": ADDERS[:count],
+            "people": PEOPLE, "error": None, "fetchedAt": NOW.isoformat()}
+
+
 server = ThreadingHTTPServer(("127.0.0.1", 0), partial(StaticHandler, directory=str(ROOT / "static")))
 threading.Thread(target=server.serve_forever, daemon=True).start()
 base_url = f"http://127.0.0.1:{server.server_port}"
-requests = {"collections": [], "collection": [], "image": [], "review": [], "preview": [], "accept": []}
+requests = {"collections": [], "collection": [], "image": [], "review": [], "preview": [], "accept": [],
+            "adders": []}
 
 
 def routes(route):
@@ -95,6 +153,9 @@ def routes(route):
     elif parsed.path == "/api/collectalytics/review":
         requests["review"].append(query)
         data = REVIEW
+    elif parsed.path == "/api/collectalytics/adders":
+        requests["adders"].append(query)
+        data = adders_answer(query)
     elif parsed.path == "/api/collectalytics/comment-preview":
         body = request.post_data_json
         requests["preview"].append(body)
@@ -135,6 +196,16 @@ try:
         page.on("pageerror", lambda error: errors.append(str(error)))
         install_fixture(page, base_url)
         page.route("**/*", routes)
+        # Records the adders panel's loading states as they pass.
+        page.add_init_script("""document.addEventListener('DOMContentLoaded', () => {
+            window.__addersSeen = { placeholder: false, notes: [] };
+            new MutationObserver(() => {
+                const seen = window.__addersSeen;
+                if (document.querySelector('#caAddersShare .ca-share-placeholder')) seen.placeholder = true;
+                const note = document.getElementById('caAddersNote')?.textContent;
+                if (note && seen.notes.at(-1) !== note) seen.notes.push(note);
+            }).observe(document.getElementById('caAddersPanel'), { subtree: true, childList: true, characterData: true });
+        });""")
         page.goto(base_url, wait_until="networkidle")
         page.locator(".creator-card").first.wait_for()
 
@@ -267,9 +338,87 @@ try:
         assert page.locator("#caCreator").input_value() == ITEMS[0]["creator"]
         assert page.locator("#caCreatorReport .ca-dot").count() >= 1
 
+        # Who added the items: every item in exactly one part, unknowns shown, not guessed.
+        page.wait_for_function("() => !document.getElementById('caAddersMore').classList.contains('hidden')")
+        # Batch after batch up to the round, drawing as it went: a placeholder, then progress.
+        assert requests["adders"] == [{"id": [str(FOCUS)]}, {"id": [str(FOCUS)], "more": ["1"]}], requests["adders"]
+        seen = page.evaluate("() => window.__addersSeen")
+        assert seen["placeholder"] and any(note.startswith("Checking who added each item… 10 of 30") for note in seen["notes"]), seen
+        assert page.locator("#caAddersProgress").is_hidden() and page.locator("#caAddersPanel").get_attribute("aria-busy") == "false"
+
+        def category(row):
+            if row["source"] != "other":
+                return row["source"]
+            return "recommended" if row["adderId"] == 77 else "self"
+        CATEGORIES = ["owner", "collaborator", "recommended", "self", "unknown"]
+
+        def share():
+            return dict(page.eval_on_selector_all("#caAddersShare li", "items => items.map(item => [item.dataset.category, item.querySelector('strong').textContent])"))
+        first = {name: sum(1 for row in ADDERS[:20] if category(row) == name) for name in CATEGORIES}
+        assert share() == {**{key: str(value) for key, value in first.items() if value}, "unchecked": "10"}, share()
+        assert "accepted" not in " ".join(texts(page, "#caAddersShare .ca-share-name")).lower()
+        assert page.locator("#caAddersNote").text_content().startswith("20 of 30 items checked"), page.locator("#caAddersNote").text_content()
+        # One short line under the heading says what "other accounts" can and cannot mean.
+        caveat = page.locator("#caAddersCaveat").text_content()
+        assert caveat == ("Items from other accounts are probably accepted submissions. Civitai doesn’t show "
+                          "which items were reviewed, so this isn’t confirmed."), caveat
+        caveat_box, heading_box = (page.locator(selector).bounding_box() for selector in ("#caAddersCaveat", "#caAddersPanel h3"))
+        assert caveat_box["y"] - heading_box["y"] < 80, (caveat_box, heading_box)
+        # The day chart above is split by the same categories as they arrive; blue also holds
+        # what is not checked yet, and says so.
+        days_legend = page.eval_on_selector_all("#caDaysLegend li", "items => items.map(item => [item.dataset.category, item.textContent])")
+        assert days_legend[0] == ["owner", "Added by you, or not checked yet"], days_legend
+        assert [entry[0] for entry in days_legend] == [name for name in CATEGORIES if first[name]], days_legend
+        more = page.locator("#caAddersMore")
+        assert more.is_visible() and more.text_content() == "Check 10 more"
+        more.click()
+        page.wait_for_function("() => document.getElementById('caAddersPanel').getAttribute('aria-busy') === 'false' && !document.querySelector('#caAddersShare li[data-category=unchecked]')")
+        assert more.is_hidden()
+        assert requests["adders"][2:] == [{"id": [str(FOCUS)], "more": ["1"]}], requests["adders"]
+        everything = {name: sum(1 for row in ADDERS if category(row) == name) for name in CATEGORIES}
+        assert share() == {key: str(value) for key, value in everything.items()}, share()
+        assert page.locator("#caAddersPanel table, #caAddersPanel details, #caAddersStats, #caPeriods").count() == 0
+        assert texts(page, "#caDaysLegend li") == ["Added by you", "Collaborators", "Others’ picks of someone else’s work",
+                                                  "Self-submitted by the artist", "Adder not reported"], texts(page, "#caDaysLegend li")
+        # Every day's parts stack from the baseline in that order; a mixed day says so on hover.
+        stacks = page.eval_on_selector_all("#caDays .ca-bar", "bars => bars.map(bar => bar.dataset.category)")
+        assert set(stacks) == set(CATEGORIES), stacks
+        page.locator("#caDays .ca-hit").last.hover()
+        lines = texts(page, "#caTooltip .ca-tooltip-part")
+        assert lines and all(line.split(" ", 1)[0].isdigit() for line in lines), lines
+        page.mouse.move(0, 0)
+        # One palette: each category has the same colour in the share bar and the day chart.
+        colours = page.evaluate("""names => names.map(name => [
+            getComputedStyle(document.querySelector('#caAddersShare .ca-share-part.ca-cat-' + name)).backgroundColor,
+            getComputedStyle(document.querySelector('#caDays .ca-bar.ca-cat-' + name)).fill])""", ["owner", "collaborator", "recommended", "self"])
+        assert all(share_colour == fill for share_colour, fill in colours) and len({fill for _, fill in colours}) == 4, colours
+        # Other accounts as a table: Account, a split bar, then Theirs and Others' with swatches.
+        others = [row for row in ADDERS if row["source"] == "other"]
+        assert texts(page, "#caSubmitters .ca-submitter-head .ca-split-part") == ["Theirs", "Others’"]
+        assert page.locator("#caSubmitters .ca-submitter-head .ca-bar-name").text_content() == "Account"
+        rows = page.eval_on_selector_all("#caSubmitters a.ca-submitter-row", """rows => rows.map(row => [
+            row.querySelector('.ca-bar-name').textContent,
+            [...row.querySelectorAll('.ca-split-track .ca-bar-fill')].map(fill => [...fill.classList].find(name => name.startsWith('ca-cat-')).slice(7)),
+            [...row.querySelectorAll('.ca-split-part')].map(part => [part.dataset.category, part.textContent])])""")
+        assert rows[0] == ["Friend", ["recommended"], [["self", ""], ["recommended", "6"]]], rows[0]
+        names_by_id = {person["id"]: person["name"] for person in PEOPLE}
+        own_by_name = {}
+        for row in others:
+            if row["adderId"] != 77:
+                own_by_name[names_by_id[row["adderId"]]] = own_by_name.get(names_by_id[row["adderId"]], 0) + 1
+        assert {name: (fills, parts) for name, fills, parts in rows[1:]} == {
+            name: (["self"], [["self", str(count)], ["recommended", ""]]) for name, count in own_by_name.items()}, rows
+        assert page.locator("#caSubmitters a.ca-submitter-row").first.get_attribute("href") == "https://civitai.red/user/Friend"
+        assert page.locator("#caSubmitters .ca-split-part .ca-swatch").count() == len(rows)
+        # Text stays in the text colour on the panel; only the swatches and bars carry the split.
+        assert page.evaluate("() => [...document.querySelectorAll('#caSubmitters .ca-split-part')].every(part => getComputedStyle(part).backgroundColor === 'rgba(0, 0, 0, 0)')")
+        page.locator("#caAddersPanel").screenshot(path=str(test_safety.REPORTS / "collectalytics-adders.png"))
+        page.locator(".ca-days-panel").screenshot(path=str(test_safety.REPORTS / "collectalytics-days-split.png"))
+
         # One bar per day with additions; empty days are kept as gaps, not dropped.
         days = page.evaluate("() => document.querySelectorAll('#caDays .ca-hit').length")
-        bars = page.evaluate("() => document.querySelectorAll('#caDays .ca-bar').length")
+        # Days with additions, however many parts each one's bar is split into.
+        bars = page.evaluate("() => [...document.querySelectorAll('#caDays .ca-hit')].filter(hit => !hit.getAttribute('aria-label').endsWith(': 0')).length")
         added_days = {datetime.fromisoformat(row["addedAt"].replace("Z", "+00:00")).astimezone(
             timezone(timedelta(hours=1))).date() for row in ITEMS}
         assert bars <= len(added_days) and days >= bars and days >= 20, (days, bars)
@@ -334,6 +483,10 @@ try:
         gap = page.evaluate("() => document.querySelector('.ca-bars-panel').getBoundingClientRect().top - document.querySelector('.ca-creator-panel').getBoundingClientRect().bottom")
         assert 0 < gap <= 20, f"the creator bars should follow the creator check directly, not {gap}px below"
         assert snippet[2] == days[2], boxes
+        # Who added the items sits low, full width, under the creators and above the snippet.
+        order = page.evaluate("""() => ['.ca-bars-panel', '.ca-recent-panel', '.ca-adders-panel', '.ca-snippet-panel']
+            .map(selector => { const box = document.querySelector(selector).getBoundingClientRect(); return [Math.round(box.top), Math.round(box.bottom), Math.round(box.width)]; })""")
+        assert order[2][0] > max(order[0][1], order[1][1]) and order[2][1] < order[3][0] and order[2][2] == days[2], order
         review_box = page.evaluate("() => { const box = document.querySelector('.ca-review-panel').getBoundingClientRect(); return [Math.round(box.top), Math.round(box.width)]; }")
         assert review_box[1] == days[2] and review_box[0] < days[0], (review_box, days)
 
@@ -391,8 +544,25 @@ try:
         # A followed collection without a follower count says so in the snippet.
         page.wait_for_function("() => document.querySelectorAll('#caStats .ca-stat').length && document.getElementById('caOpen').textContent.includes('Museum')")
         assert page.locator("#caOwner").text_content() == "By Curator"
-        # Someone else's collection has no queue here, and none is read.
+        # Someone else's collection has no queue here, and none is read. Who added what is
+        # shown for it too, with blue as its owner by name.
         assert page.locator("#caReviewPanel").is_hidden()
+        page.locator("#caAddersShare li").first.wait_for()
+        assert requests["adders"][-1]["id"] == [str(FOLLOWED)], requests["adders"]
+        assert page.locator("#caAddersPanel").is_visible()
+        followed_share = page.eval_on_selector_all("#caAddersShare li", "items => items.map(item => [item.dataset.category, item.querySelector('.ca-share-name').textContent, item.querySelector('strong').textContent])")
+        assert followed_share == [["owner", "Added by Curator", "1"], ["recommended", "Others’ picks of someone else’s work", "1"],
+                                  ["self", "Self-submitted by the artist", "1"]], followed_share
+        page.wait_for_function("() => document.querySelector('#caDaysLegend li')?.textContent === 'Added by Curator'")
+        # One item each, so by name.
+        assert texts(page, "#caSubmitters a.ca-submitter-row .ca-bar-name") == sorted(["Friend", ITEMS[2]["creator"]]), texts(page, "#caSubmitters .ca-bar-name")
+        # Where Civitai tells this account nothing, the panel says so and the chart stays blue.
+        followed_state["available"] = False
+        page.locator("#caRefresh").click()
+        page.wait_for_function("() => document.getElementById('caAddersNote').textContent.startsWith('Civitai doesn’t tell your account')")
+        assert page.locator("#caAddersShare li").count() == 0 and page.locator("#caAddersParts").is_hidden()
+        assert page.locator("#caDaysLegend").is_hidden() and page.locator("#caDays .ca-bar[data-category]").count() == 0
+        followed_state["available"] = True
         assert all(query["id"] == [str(FOCUS)] for query in requests["review"]), requests["review"]
         assert texts(page, "#caStats .ca-stat strong")[2] == "—"
         assert page.locator("#caFollowersNote").is_visible()

@@ -4,7 +4,7 @@ import { bindDialog } from './dialog.js';
 // Collectalytics: statistics for one collection the account owns or follows, a creator
 // check for "what have I added from them lately", a Civitai-ready stats snippet, and the
 // review queue of a collection the account owns, where an item can be accepted with a
-// thanks comment.
+// thanks comment, and, for an owned collection, who added its items.
 // The server hands over every accepted item; the counting is done here so days follow
 // the reader's own time zone.
 // The last opened collection and the day/week choice, kept across restarts.
@@ -145,22 +145,68 @@ export function analyse(items) {
 }
 
 // Additions per day or per week, with every empty bucket in between.
-export function buckets(dated, unit) {
+// With ``categoryOf``, each bucket also counts its items by category, for a stacked chart.
+export function buckets(dated, unit, categoryOf = null) {
   if (!dated.length) return [];
   const start = unit === 'week' ? startOfWeek : startOfDay;
   const counts = new Map();
+  const parts = new Map();
   for (const item of dated) {
     const key = dayKey(start(item.added));
     counts.set(key, (counts.get(key) || 0) + 1);
+    if (categoryOf) {
+      const bucket = parts.get(key) || {};
+      const category = categoryOf(item);
+      bucket[category] = (bucket[category] || 0) + 1;
+      parts.set(key, bucket);
+    }
   }
   const result = [];
   const end = start(dated[0].added);
   for (let cursor = start(dated.at(-1).added); cursor <= end;) {
     const key = dayKey(cursor);
-    result.push({ key, date: new Date(cursor), count: counts.get(key) || 0 });
+    result.push({ key, date: new Date(cursor), count: counts.get(key) || 0, ...(categoryOf ? { parts: parts.get(key) || {} } : {}) });
     cursor = new Date(cursor.getFullYear(), cursor.getMonth(), cursor.getDate() + (unit === 'week' ? 7 : 1));
   }
   return result;
+}
+
+// Who added what, from the server's lookup. Civitai shows no one which items were reviewed,
+// so items are grouped by who added them, never called accepted submissions. One palette
+// throughout: "owner" (blue, also every item not looked up yet), "collaborator" (today's
+// list), another account's "recommended" pick of someone else's artwork, a "self"
+// submission of their own, "unknown" when Civitai named nobody, and "unchecked".
+export const CATEGORIES = ['owner', 'collaborator', 'recommended', 'self', 'unknown', 'unchecked'];
+
+export function itemCategory(item, row) {
+  if (!row) return 'unchecked';
+  if (row.source !== 'other') return row.source;
+  return item.creatorId != null && item.creatorId === row.adderId ? 'self' : 'recommended';
+}
+
+export function attribution(items, answer) {
+  const counts = Object.fromEntries(CATEGORIES.map(category => [category, 0]));
+  const looked = new Map((answer?.adders || []).map(row => [row.collectionItemId, row]));
+  const people = new Map((answer?.people || []).map(person => [person.id, person]));
+  const categories = new Map();
+  const others = new Map();
+  for (const item of items) {
+    const row = looked.get(item.collectionItemId);
+    const category = itemCategory(item, row);
+    counts[category] += 1;
+    categories.set(item.collectionItemId, category);
+    if (category !== 'recommended' && category !== 'self') continue;
+    if (!others.has(row.adderId)) {
+      const person = people.get(row.adderId) || {};
+      others.set(row.adderId, { id: row.adderId, name: person.name || `User ${row.adderId}`,
+        profileUrl: person.profileUrl || null, count: 0, self: 0, recommended: 0 });
+    }
+    const entry = others.get(row.adderId);
+    entry.count += 1;
+    entry[category] += 1;
+  }
+  const ranked = [...others.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  return { counts, total: items.length, categories, ranked, unique: others.size };
 }
 
 // The snippet as Civitai-safe HTML and as plain text. Only tags that survive the
@@ -195,6 +241,7 @@ export function mountCollectalytics() {
     collections: null, selected: saved.collectionId ?? null, report: null, analysis: null,
     bucket: saved.bucket === 'week' ? 'week' : 'day', allCreators: false, creatorKey: null,
     day: null, loading: 0, listing: null, active: false, account: undefined, review: null,
+    adders: null, allSubmitters: false, addersLoading: null, categories: null, daysScrolled: false,
     // Bumped when the account changes, so answers for the previous one are dropped.
     epoch: 0, stale: false,
   };
@@ -268,6 +315,8 @@ export function mountCollectalytics() {
     const token = ++state.loading;
     if (state.creatorTarget?.collectionId !== id) state.creatorTarget = null;
     state.selected = id;
+    state.daysScrolled = false;
+    state.categories = null;
     state.creatorKey = null;
     state.day = null;
     save();
@@ -287,6 +336,7 @@ export function mountCollectalytics() {
         (report.truncated ? ' This collection is larger than the app reads at once, so only the most recently added items are counted.' : ''));
       render();
       loadReview(token, report.collection, refresh);
+      loadAdders(token, report.collection, refresh);
     } catch (error) {
       if (token !== state.loading) return;
       message(error.message, true);
@@ -294,6 +344,192 @@ export function mountCollectalytics() {
     } finally {
       if (token === state.loading) $('caRefresh').disabled = false;
     }
+  }
+
+  // -- who added the items ---------------------------------------------------------
+
+  const CATEGORY_LABELS = {
+    owner: 'Added by you', collaborator: 'Collaborators', recommended: 'Others’ picks of someone else’s work',
+    self: 'Self-submitted by the artist', unknown: 'Adder not reported', unchecked: 'Not checked yet',
+  };
+  // Blue is the collection's owner: you, or them by name in a collection you follow.
+  function categoryLabel(category) {
+    const answer = state.adders;
+    if (category !== 'owner' || !answer || answer.owned) return CATEGORY_LABELS[category];
+    return `Added by ${answer.ownerName || 'the owner'}`;
+  }
+  // Stacked from the baseline up. Items not looked up yet stay in the default blue.
+  const STACK = ['owner', 'collaborator', 'recommended', 'self', 'unknown'];
+  const stackOf = category => (category === 'unchecked' ? 'owner' : category);
+
+  // Looked up for every collection, owned or followed, after the statistics. Civitai only
+  // answers where the account may add or manage; elsewhere the server says unavailable.
+  // The server answers one small batch per call and spaces its lookups out; this asks
+  // batch after batch up to a round, drawing as it goes, and stops when another
+  // collection is opened.
+  async function loadAdders(token, collection, refresh, more = false) {
+    $('caAddersPanel').classList.remove('hidden');
+    if (!more) { state.adders = null; state.categories = null; state.allSubmitters = false; }
+    const loading = { token, checked: state.adders?.checked ?? 0, target: null };
+    state.addersLoading = loading;
+    const current = () => token === state.loading && state.addersLoading === loading;
+    showAddersLoading();
+    try {
+      let answer = await api(`/api/collectalytics/adders?id=${collection.id}${refresh ? '&refresh=1' : ''}${more ? '&more=1' : ''}`, { timeoutMs: 120000 });
+      loading.target = (more ? loading.checked : 0) + answer.round;
+      while (current()) {
+        const progressed = answer.checked > loading.checked;
+        loading.checked = answer.checked;
+        state.adders = answer;
+        renderAdders();
+        if (answer.complete || answer.error || !answer.available || !progressed || answer.checked >= loading.target) break;
+        answer = await api(`/api/collectalytics/adders?id=${collection.id}&more=1`, { timeoutMs: 120000 });
+      }
+    } catch (error) {
+      if (current()) addersNote(error.message, true);
+    } finally {
+      if (current()) { state.addersLoading = null; if (state.adders) renderAdders(); else showAddersLoading(false); }
+    }
+  }
+
+  // Before the first batch: a placeholder bar. While more are read: progress in the note.
+  function showAddersLoading(active = true) {
+    $('caAddersPanel').classList.toggle('loading', active && !state.adders);
+    $('caAddersPanel').setAttribute('aria-busy', String(active));
+    $('caAddersMore').disabled = active;
+    if (state.adders) {
+      if (active) { $('caAddersMore').classList.add('hidden'); addersNote('Checking more items on Civitai…'); }
+      return;
+    }
+    $('caSubmitters').replaceChildren();
+    $('caAddersParts').classList.add('hidden');
+    $('caAddersCaveat').textContent = '';
+    if (!active) return;
+    $('caAddersShare').replaceChildren(element('div', 'ca-share-bar ca-share-placeholder'));
+    addersNote('Reading who added each item from Civitai, a batch at a time…');
+  }
+
+  function addersNote(text, error = false) {
+    $('caAddersNote').textContent = text;
+    $('caAddersNote').classList.toggle('error', error);
+  }
+
+  function renderAdders() {
+    const answer = state.adders;
+    const summary = attribution(state.report.items, answer);
+    const { counts, total } = summary;
+    const pct = value => `${(value / (total || 1) * 100).toFixed(1)}%`;
+    const remaining = answer.images - answer.checked;
+    const loading = state.addersLoading;
+    const busy = !!loading && !answer.error;
+    $('caAddersPanel').classList.remove('loading');
+    $('caAddersPanel').setAttribute('aria-busy', String(busy));
+    $('caAddersParts').classList.remove('hidden');
+    const progress = $('caAddersProgress');
+    progress.classList.toggle('hidden', !busy || !loading.target);
+    if (busy && loading.target) {
+      const done = Math.min(1, answer.checked / Math.min(loading.target, answer.images || 1));
+      progress.firstElementChild.style.width = `${(done * 100).toFixed(1)}%`;
+    }
+    if (!answer.available) {
+      // Civitai names nobody to this account: say so once, and leave the charts as they are.
+      progress.classList.add('hidden');
+      $('caAddersMore').classList.add('hidden');
+      $('caAddersParts').classList.add('hidden');
+      $('caAddersShare').replaceChildren();
+      $('caAddersCaveat').textContent = '';
+      addersNote('Civitai doesn’t tell your account who added this collection’s items. It only does for the owner, collaborators, and followers of collections that take submissions.');
+      state.categories = null;
+      renderDays();
+      return;
+    }
+    addersNote((busy ? `Checking who added each item… ${number(answer.checked)} of ${number(total)} so far, newest added first.`
+      : `${number(answer.checked)} of ${number(total)} items checked, newest added first.`) +
+      (total - answer.images ? ` ${number(total - answer.images)} ${total - answer.images === 1 ? 'is not an image and is' : 'are not images and are'} not looked up.` : '') +
+      (answer.error ? ` ${answer.error}` : ''), !!answer.error);
+    const more = $('caAddersMore');
+    more.classList.toggle('hidden', !remaining || busy);
+    more.disabled = busy;
+    more.textContent = `Check ${number(Math.min(answer.round, remaining))} more`;
+
+    // The whole collection as one bar: every item in exactly one part, unknowns included.
+    const bar = element('div', 'ca-share-bar');
+    bar.setAttribute('role', 'img');
+    bar.setAttribute('aria-label', CATEGORIES.map(category => `${categoryLabel(category)}: ${counts[category]}`).join(', '));
+    const legend = element('ul', 'ca-share-legend');
+    for (const category of CATEGORIES) {
+      const count = counts[category];
+      if (!count) continue;
+      const part = element('span', `ca-share-part ca-cat-${category}`);
+      part.style.flexGrow = String(count);
+      part.title = `${categoryLabel(category)}: ${number(count)} (${pct(count)})`;
+      bar.append(part);
+      const entry = element('li');
+      entry.dataset.category = category;
+      entry.append(element('span', `ca-swatch ca-cat-${category}`), element('span', 'ca-share-name', categoryLabel(category)),
+        element('strong', '', number(count)), element('span', 'ca-share-pct', pct(count)));
+      legend.append(entry);
+    }
+    $('caAddersShare').replaceChildren(bar, legend);
+    renderSubmitters(summary);
+    $('caAddersCaveat').textContent = caveat(answer);
+    // The day chart above fills in by category as batches arrive.
+    state.categories = summary.categories;
+    renderDays();
+  }
+
+  // Civitai shows no one which items were reviewed, so this says what "other accounts"
+  // can and cannot mean, in one line under the heading.
+  function caveat(answer) {
+    return answer.write === 'Review'
+      ? 'Items from other accounts are probably accepted submissions. Civitai doesn’t show which items were reviewed, so this isn’t confirmed.'
+      : 'This collection doesn’t take submissions for review now, so items from other accounts may have been added directly.';
+  }
+
+  // Other accounts as a small table: name, a bar split into their own artwork and others',
+  // then each count beside its colour. Column headers stand in for a legend.
+  function renderSubmitters(summary) {
+    const { ranked } = summary;
+    const shown = state.allSubmitters ? ranked : ranked.slice(0, TOP_CREATORS);
+    const max = Math.max(1, ...ranked.map(entry => entry.count));
+    const top = ranked[0];
+    const fromOthers = summary.counts.recommended + summary.counts.self;
+    $('caSubmittersNote').textContent = top
+      ? `${number(summary.unique)} account${summary.unique === 1 ? '' : 's'}. ${top.name} added ${(top.count / (fromOthers || 1) * 100).toFixed(1)}% of the items from other accounts.`
+      : 'No items from other accounts among those checked.';
+    const head = element('div', 'ca-bar-row ca-submitter-row ca-submitter-head');
+    head.setAttribute('aria-hidden', 'true');
+    const headValues = element('span', 'ca-split-value');
+    headValues.append(element('span', 'ca-split-part', 'Theirs'), element('span', 'ca-split-part', 'Others’'));
+    head.append(element('span', 'ca-bar-name', 'Account'), element('span', ''), headValues);
+    const rows = shown.map(entry => {
+      const row = element(entry.profileUrl ? 'a' : 'span', 'ca-bar-row ca-submitter-row');
+      if (entry.profileUrl) { row.href = entry.profileUrl; row.target = '_blank'; row.rel = 'noopener'; }
+      row.title = `${entry.name}: ${number(entry.count)} added · ${number(entry.self)} their own artwork · ${number(entry.recommended)} someone else’s`;
+      const track = element('span', 'ca-bar-track ca-split-track');
+      track.style.width = `${entry.count / max * 100}%`;
+      const value = element('span', 'ca-bar-value ca-split-value');
+      for (const category of ['self', 'recommended']) {
+        const count = entry[category];
+        const part = element('span', 'ca-split-part');
+        part.dataset.category = category;
+        if (count) {
+          const fill = element('span', `ca-bar-fill ca-cat-${category}`);
+          fill.style.flexGrow = String(count);
+          track.append(fill);
+          part.append(element('span', `ca-swatch ca-cat-${category}`), document.createTextNode(number(count)));
+        }
+        value.append(part);
+      }
+      const frame = element('span', 'ca-split-frame');
+      frame.append(track);
+      row.append(element('span', 'ca-bar-name', entry.name), frame, value);
+      return row;
+    });
+    $('caSubmitters').replaceChildren(...(rows.length ? [head, ...rows] : []));
+    const button = $('caAllSubmitters');
+    button.classList.toggle('hidden', ranked.length <= TOP_CREATORS);
+    button.textContent = state.allSubmitters ? `Show top ${TOP_CREATORS}` : `Show all ${number(ranked.length)}`;
   }
 
   // -- review queue ----------------------------------------------------------------
@@ -611,13 +847,23 @@ export function mountCollectalytics() {
 
   // -- items per day ----------------------------------------------------------------
 
+  // One blue bar per day; for an owned collection each bar is split by who added its items
+  // as the lookup arrives, from the baseline up in the panel's order.
   function renderDays() {
-    const rows = buckets(state.analysis.dated, state.bucket);
+    const categories = state.categories;
+    const rows = buckets(state.analysis.dated, state.bucket, categories ? item => stackOf(categories.get(item.collectionItemId) || 'unchecked') : null);
+    renderDaysLegend(rows);
     for (const button of $('caBucket').querySelectorAll('button')) {
       button.setAttribute('aria-checked', String(button.dataset.bucket === state.bucket));
     }
     const chart = $('caDays');
     chart.replaceChildren();
+    // The same texture as the legends for items Civitai named nobody for.
+    const hatch = svg('pattern', { id: 'caUnknownHatch', width: 6, height: 6, patternUnits: 'userSpaceOnUse', patternTransform: 'rotate(45)' });
+    hatch.append(svg('rect', { width: 3, height: 6, class: 'ca-hatch-line' }));
+    const defs = svg('defs');
+    defs.append(hatch);
+    chart.append(defs);
     const undated = state.analysis.items.length - state.analysis.dated.length;
     const unit = state.bucket === 'week' ? 'week' : 'day';
     const busiest = rows.reduce((best, row) => (row.count > (best?.count ?? 0) ? row : best), null);
@@ -650,7 +896,21 @@ export function mountCollectalytics() {
       const barWidth = Math.max(2, Math.min(columnWidth - 2, 22));
       const barX = x + (columnWidth - barWidth) / 2;
       const barHeight = row.count / ceiling * plot;
-      if (row.count) chart.append(svg('path', { d: topRounded(barX, top + plot - barHeight, barWidth, barHeight, 3), class: `ca-bar${state.day === row.key ? ' selected' : ''}` }));
+      if (row.count && !row.parts) chart.append(svg('path', { d: topRounded(barX, top + plot - barHeight, barWidth, barHeight, 3), class: `ca-bar${state.day === row.key ? ' selected' : ''}` }));
+      if (row.count && row.parts) {
+        // Each part sits on the one below, 2px apart; only the top part is rounded.
+        if (state.day === row.key) chart.append(svg('rect', { x, y: top, width: columnWidth, height: plot, class: 'ca-column-selected' }));
+        const present = STACK.filter(category => row.parts[category]);
+        let base = top + plot;
+        present.forEach((category, position) => {
+          const full = row.parts[category] / ceiling * plot;
+          const height = Math.max(1, full - (position ? 2 : 0));
+          const y = base - full;
+          chart.append(svg('path', { d: position === present.length - 1 ? topRounded(barX, y + (full - height), barWidth, height, 3)
+            : `M${barX},${base}V${base - height}H${barX + barWidth}V${base}Z`, class: `ca-bar ca-cat-${category}`, 'data-category': category }));
+          base = y;
+        });
+      }
       if (index % every === 0) chart.append(svg('text', { x: x + columnWidth / 2, y: height - 10, 'text-anchor': 'middle', class: 'ca-tick' }, formatDay(row.date)));
       const hit = svg('rect', { x, y: top, width: columnWidth, height: plot, class: 'ca-hit', tabindex: '0', role: 'button',
         'aria-label': `${label(row)}: ${row.count}` });
@@ -663,8 +923,9 @@ export function mountCollectalytics() {
       hit.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); choose(); } });
       chart.append(hit);
     });
-    // Newest days are the interesting end, so a wide chart opens scrolled to them.
-    chart.parentElement.scrollLeft = chart.parentElement.scrollWidth;
+    // Newest days are the interesting end, so a wide chart opens scrolled to them; a redraw
+    // as the lookup fills in keeps where the reader scrolled to.
+    if (!state.daysScrolled) { chart.parentElement.scrollLeft = chart.parentElement.scrollWidth; state.daysScrolled = true; }
     renderDayItems(rows);
   }
 
@@ -682,7 +943,39 @@ export function mountCollectalytics() {
   function tooltip(row, target) {
     const tip = $('caTooltip');
     if (!row) { tip.classList.add('hidden'); return; }
-    tip.replaceChildren(element('strong', '', number(row.count)), document.createTextNode(` ${row.count === 1 ? 'item' : 'items'} · ${label(row)}`));
+    const head = element('div');
+    head.append(element('strong', '', number(row.count)), ` ${row.count === 1 ? 'item' : 'items'} · ${label(row)}`);
+    tip.replaceChildren(head, ...STACK.filter(category => row.parts?.[category]).map(category => {
+      const line = element('div', 'ca-tooltip-part');
+      line.append(element('span', `ca-swatch ca-cat-${category}`), `${number(row.parts[category])} ${dayLabel(category)}`);
+      return line;
+    }));
+    placeTooltip(tip, target);
+  }
+
+  // In the day chart blue also holds what is not looked up yet, and says so.
+  function dayLabel(category) {
+    const text = categoryLabel(category);
+    if (category !== 'owner') return text;
+    const lowered = `added by${text.slice('Added by'.length)}`;
+    return state.adders && !state.adders.complete ? `${lowered}, or not checked yet` : lowered;
+  }
+
+  function renderDaysLegend(rows) {
+    const legend = $('caDaysLegend');
+    const present = STACK.filter(category => rows.some(row => row.parts?.[category]));
+    legend.classList.toggle('hidden', !rows.some(row => row.parts));
+    legend.replaceChildren(...present.map(category => {
+      const entry = element('li');
+      entry.dataset.category = category;
+      const text = dayLabel(category);
+      entry.append(element('span', `ca-swatch ca-cat-${category}`), text[0].toUpperCase() + text.slice(1));
+      return entry;
+    }));
+  }
+
+  // Above the hovered column, kept inside the chart's frame.
+  function placeTooltip(tip, target) {
     tip.classList.remove('hidden');
     const box = target.getBoundingClientRect();
     const frame = tip.offsetParent.getBoundingClientRect();
@@ -988,15 +1281,22 @@ export function mountCollectalytics() {
     if (!state.collections) { loadCollections(true); return; }
     open(state.selected, true);
   });
-  $('caBucket').addEventListener('click', event => {
+  // Both charts share the day/week choice; either toggle switches both.
+  function chooseBucket(event) {
     const button = event.target.closest('button[data-bucket]');
     if (!button || button.dataset.bucket === state.bucket) return;
     state.bucket = button.dataset.bucket;
     state.day = null;
+    state.daysScrolled = false;
     save();
     renderDays();
-  });
+  }
+  $('caBucket').addEventListener('click', chooseBucket);
   $('caAllCreators').addEventListener('click', () => { state.allCreators = !state.allCreators; renderCreators(); });
+  $('caAllSubmitters').addEventListener('click', () => { state.allSubmitters = !state.allSubmitters; renderAdders(); });
+  $('caAddersMore').addEventListener('click', () => {
+    if (state.report) loadAdders(state.loading, state.report.collection, false, true);
+  });
   $('caCreator').addEventListener('input', event => {
     if (!state.analysis) return;
     const creator = findCreator(event.target.value);
@@ -1040,6 +1340,9 @@ export function mountCollectalytics() {
     state.report = null;
     state.analysis = null;
     state.review = null;
+    state.adders = null;
+    state.categories = null;
+    state.addersLoading = null;
     state.stale = false;
     state.loading++;
     $('caBody').classList.add('hidden');
@@ -1051,6 +1354,7 @@ export function mountCollectalytics() {
     const width = Math.round(entry.contentRect.width);
     if (!width || width === frameWidth) return;
     frameWidth = width;
+    state.daysScrolled = false;
     if (state.analysis) renderDays();
   }).observe($('caDays').parentElement);
   // Content levels and hidden lists decide which stills may show.

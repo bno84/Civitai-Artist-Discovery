@@ -86,7 +86,8 @@ TIME_MACHINE = TimeMachine(DATA_ROOT / "discovery", HISTORY, TASTE)
 MUSIC_SCOUT = MusicScout(HISTORY, social=lambda: music_scout_client(),
                          root=DATA_ROOT / "discovery")
 # Collection statistics, read on request and kept in memory for a few minutes.
-COLLECTALYTICS = Collectalytics(social=lambda: collectalytics_client())
+COLLECTALYTICS = Collectalytics(social=lambda: collectalytics_client(),
+                                store=DATA_ROOT / "collectalytics-adders.json")
 WRITE_LOCK = threading.RLock()
 ARTWORK_AVAILABILITY = ArtworkAvailability()
 HISTORY.on_block_complete = lambda key, merged: prepare_finished_block(key, merged)
@@ -1748,6 +1749,26 @@ class Handler(BaseHTTPRequestHandler):
             except NotListed as error: self.json_response({"error": str(error)}, 404)
             except NotReviewable as error: self.json_response({"error": str(error)}, 403)
             except Exception as error: self.internal_error("Collectalytics review queue", error)
+            return
+        if parsed.path == "/api/collectalytics/adders":
+            # Read only: who added the accepted items of an owned collection, a step at a time.
+            try: collection_id = int(query.get("id", [""])[0])
+            except ValueError:
+                self.json_response({"error": "Choose a collection by its ID"}, 400)
+                return
+            try:
+                user_id = connected_user_id()
+                answer = COLLECTALYTICS.attribution(
+                    user_id, collection_id, more=query.get("more", ["0"])[0] == "1",
+                    refresh=query.get("refresh", ["0"])[0] == "1")
+                if connected_user_id() != user_id:
+                    COLLECTALYTICS.forget(user_id, collection_id)
+                    self.json_response({"error": "The signed-in account changed. Open the collection again."}, 409)
+                    return
+                self.json_response(answer)
+            except PermissionError as error: self.json_response({"error": str(error)}, 401)
+            except NotListed as error: self.json_response({"error": str(error)}, 404)
+            except Exception as error: self.internal_error("Collectalytics adders", error)
             return
         if parsed.path == "/api/collectalytics/image":
             try: image_id = int(query.get("id", [""])[0])

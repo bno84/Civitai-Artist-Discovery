@@ -22,13 +22,13 @@
 .ca-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
 @media (min-width: 760px) {
   .ca-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .ca-days-panel, .ca-bars-panel, .ca-snippet-panel { grid-column: 1 / -1; }
+  .ca-days-panel, .ca-adders-panel, .ca-bars-panel, .ca-snippet-panel { grid-column: 1 / -1; }
 }
 /* The creator check and bars are one column only on wide windows. */
 .ca-side { display: contents; }
 @media (min-width: 1200px) {
   .ca-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
-  .ca-days-panel { grid-column: 1 / -1; }
+  .ca-days-panel, .ca-adders-panel { grid-column: 1 / -1; }
   .ca-recent-panel { grid-column: span 2; }
   .ca-side { grid-column: span 4; display: grid; gap: 16px; align-content: start; min-width: 0; }
   .ca-snippet-panel { grid-column: 1 / -1; }
@@ -46,7 +46,7 @@
 .ca-chart .ca-grid-line { stroke: var(--line); stroke-width: 1; stroke-dasharray: 2 4; }
 .ca-chart .ca-axis, .ca-timeline .ca-axis { stroke: var(--line); stroke-width: 1; }
 .ca-chart .ca-tick { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
-.ca-chart .ca-bar { fill: var(--accent); }
+.ca-chart .ca-bar { fill: var(--ca-you, var(--accent)); }
 .ca-chart .ca-bar.selected { fill: #b5dbfb; }
 .ca-chart .ca-hit { fill: transparent; cursor: pointer; outline: none; }
 .ca-chart .ca-hit:hover, .ca-chart .ca-hit:focus-visible { fill: #ffffff0d; }
@@ -162,4 +162,69 @@ textarea.ca-input { resize: vertical; line-height: 1.5; }
 @media (max-width: 520px) {
   .ca-review-row { grid-template-columns: 120px minmax(0, 1fr); }
   .ca-review-row .ca-thumb { width: 120px; }
+}
+
+/* Who added the items: one palette for the panel and the day chart. Blue is you, and the
+   default for anything not looked up yet; purple collaborators; green another account's
+   pick of someone else's artwork; orange an artist submitting their own. Validated
+   together on the panel surface for colour-blind separation. Unknown is grey with a
+   texture; "not checked" in the share bar is an outline, so neither relies on colour. */
+.collectalytics { --ca-you: #3aa0f0; --ca-collaborator: #a03ab8; --ca-recommended: #00a888; --ca-self: #e76624; --ca-unknown: #6b6e76; }
+.ca-cat-owner { background: var(--ca-you); }
+.ca-cat-collaborator { background: var(--ca-collaborator); }
+.ca-cat-recommended { background: var(--ca-recommended); }
+.ca-cat-self { background: var(--ca-self); }
+.ca-cat-unknown { background: repeating-linear-gradient(135deg, var(--ca-unknown) 0 3px, transparent 3px 6px); }
+.ca-cat-unchecked { background: transparent; box-shadow: inset 0 0 0 1px var(--muted); }
+.ca-chart .ca-bar.ca-cat-owner { fill: var(--ca-you); }
+.ca-chart .ca-bar.ca-cat-collaborator { fill: var(--ca-collaborator); }
+.ca-chart .ca-bar.ca-cat-recommended { fill: var(--ca-recommended); }
+.ca-chart .ca-bar.ca-cat-self { fill: var(--ca-self); }
+.ca-chart .ca-bar.ca-cat-unknown { fill: url(#caUnknownHatch); }
+.ca-chart .ca-hatch-line { fill: var(--ca-unknown); }
+.ca-chart .ca-column-selected { fill: #ffffff14; }
+.ca-days-legend { margin-top: 8px; font-size: 12px; color: var(--muted); }
+
+.ca-share { display: grid; gap: 10px; margin: 12px 0; }
+.ca-share-bar { display: flex; gap: 2px; height: 22px; }
+.ca-share-part { min-width: 3px; flex-basis: 0; }
+.ca-share-part:first-child { border-radius: 4px 0 0 4px; }
+.ca-share-part:last-child { border-radius: 0 4px 4px 0; }
+.ca-share-part:only-child { border-radius: 4px; }
+.ca-share-legend { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px 22px; font-size: 13px; }
+.ca-share-legend li { display: inline-flex; align-items: center; gap: 7px; }
+.ca-share-legend strong { font-variant-numeric: tabular-nums; }
+.ca-share-pct { color: var(--muted); font-variant-numeric: tabular-nums; }
+.ca-swatch { width: 12px; height: 12px; border-radius: 3px; flex: none; }
+.ca-adders-part { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; align-content: start; margin-top: 8px; }
+.ca-adders-part h4 { margin: 0; font-size: 14px; }
+.ca-adders-part .ca-bars { max-height: 520px; }
+a.ca-submitter-row { text-decoration: none; }
+.ca-caveat { margin-top: 2px; }
+#caAddersNote.error { color: var(--danger-text); }
+.ca-tooltip-part { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+.ca-tooltip-part .ca-swatch { width: 9px; height: 9px; border-radius: 2px; }
+
+/* Other accounts as a small table: name, a bar split into their own artwork and others',
+   then each count beside its colour, under column headers. */
+.ca-submitter-row { grid-template-columns: minmax(90px, 220px) minmax(60px, 1fr) 128px; }
+.ca-submitter-head { position: sticky; top: 0; z-index: 1; background: var(--panel); color: var(--muted); font-size: 12px; font-weight: 600; cursor: default; }
+.ca-submitter-head:hover { background: var(--panel); }
+.ca-split-frame { min-width: 0; }
+.ca-split-track { display: flex; gap: 2px; min-width: 2px; }
+.ca-split-track .ca-bar-fill { min-width: 3px; flex-basis: 0; border-radius: 0; }
+.ca-split-track .ca-bar-fill:last-child { border-radius: 0 4px 4px 0; }
+.ca-split-value { display: grid; grid-template-columns: repeat(2, 60px); }
+.ca-split-part { display: inline-flex; align-items: center; gap: 5px; }
+.ca-split-part .ca-swatch { width: 9px; height: 9px; border-radius: 2px; }
+
+/* While loading: a pulsing placeholder bar, then a thin progress line under the heading. */
+.ca-progress { height: 3px; margin-top: 8px; border-radius: 2px; background: var(--line); overflow: hidden; }
+.ca-progress span { display: block; height: 100%; width: 0; background: var(--accent); transition: width .3s ease; }
+.ca-share-placeholder { border-radius: 4px; background: var(--line); animation: ca-pulse 1.4s ease-in-out infinite; }
+@keyframes ca-pulse { 50% { opacity: .45; } }
+@media (prefers-reduced-motion: reduce) { .ca-share-placeholder { animation: none; } .ca-progress span { transition: none; } }
+@media (max-width: 700px) {
+  .ca-submitter-row { grid-template-columns: minmax(80px, 140px) minmax(40px, 1fr) 104px; }
+  .ca-split-value { grid-template-columns: repeat(2, 52px); }
 }

@@ -8,7 +8,9 @@ signed-out answers. The review queue: read only for owned collections, as Civita
 review page asks for it, paged, cached briefly, with each submitter, and Civitai's refusal
 passed on plainly. Accepting with thanks: the comment's markup, its preview, the write
 grant, comment before accept, no second comment after a failed accept, and refusing items
-that are gone. No request leaves the test.
+that are gone. Who added the items: owned collections only, newest added first a step at a
+time, owner, collaborator, other account or unknown, kept until a refresh, read only, and a
+failure reported with what was read kept. No request leaves the test.
 """
 import test_safety  # Fail closed before any test network request.
 
@@ -187,6 +189,50 @@ assert rendered == ('<p>&lt;b&gt;Hi&lt;/b&gt; <span data-type="mention" data-id=
 # No one to mention: a name without an id is plain text, and no name is nothing.
 assert comment_html("{submitter}|{creator}", {"id": 5, "name": "C"},
                     {"creator": "Plain"}) == "<p>|@Plain</p>"
+
+# -- who added: a lookup that fails part way keeps the batches already answered ---------
+
+class HalfClient:
+    def __init__(self):
+        self.batches = 0
+
+    def batch_query_optional(self, procedure, payloads):
+        self.batches += 1
+        if self.batches > 1:
+            raise RuntimeError("busy")
+        return [[{"collectionId": OWNED, "addedById": 5}] for _ in payloads]
+
+
+found = {}
+images = [{"collectionItemId": n, "itemId": n} for n in range(150)]
+try:
+    Collectalytics._adders(HalfClient(), OWNED, images, found)
+    raise AssertionError("the second batch should fail")
+except RuntimeError:
+    pass
+assert len(found) == 100 and set(found.values()) == {5}, len(found)
+# Batches of the requested size.
+sizes = []
+
+
+class CountingClient:
+    def batch_query_optional(self, procedure, payloads):
+        sizes.append(len(payloads))
+        return [[] for _ in payloads]
+
+
+Collectalytics._adders(CountingClient(), OWNED, images, size=50)
+assert sizes == [50, 50, 50], sizes
+
+# Lookups are spaced out across the app: three in a row take at least two intervals.
+import time
+paced = Collectalytics(social=lambda: None)
+with patch.object(collectalytics, "ATTRIBUTION_INTERVAL", 0.15):
+    started = time.monotonic()
+    for _ in range(3):
+        paced._pace()
+    elapsed = time.monotonic() - started
+assert 0.29 <= elapsed < 1, elapsed
 
 # -- paging -----------------------------------------------------------------------------
 
@@ -471,6 +517,129 @@ with patch.object(server, "COLLECTALYTICS", stats), \
         signed_in["value"] = False
         assert call(f"/api/collectalytics/review?id={OWNED}")[0] == 401
         signed_in["value"] = True
+
+        # -- who added the items -------------------------------------------------------------
+        # Owner 7 added 1; manager 9 (a collaborator on getById) added 2; Friend (77) added 3
+        # and 5, by other creators; Alpha (11) added 4, their own work; Civitai names nobody for 6.
+        FakeClient.adders = {1: [{"collectionId": OWNED, "addedById": 7}],
+                             2: [{"collectionId": OWNED, "addedById": 9}],
+                             3: [{"collectionId": FOLLOWED, "addedById": 5},
+                                 {"collectionId": OWNED, "addedById": 77}],
+                             4: [{"collectionId": OWNED, "addedById": 11}],
+                             5: [{"collectionId": OWNED, "addedById": 77}],
+                             6: []}
+        FakeClient.users = {77: "Friend", 11: "Alpha", 9: "Helper", 7: "Owner"}
+        FakeClient.calls, FakeClient.batches, FakeClient.writes = [], [], []
+        stats.usernames.clear()
+        # A collection the account neither owns nor follows is refused; nothing is asked.
+        status, answer = call(f"/api/collectalytics/adders?id={STRANGER}")
+        assert status == 404 and "own or follow" in answer["error"], answer
+        assert FakeClient.batches == [], FakeClient.batches
+        assert call("/api/collectalytics/adders?id=x")[0] == 400
+        with patch.object(collectalytics, "ATTRIBUTION_CHUNK", 4), \
+                patch.object(collectalytics, "ATTRIBUTION_INTERVAL", 0):
+            status, adders = call(f"/api/collectalytics/adders?id={OWNED}")
+            assert status == 200, adders
+            # One batch per call: the newest four added, in one request; the rest wait.
+            lookups = [payloads for name, payloads in FakeClient.batches
+                       if name == "collection.getUserCollectionItemsByItem"]
+            assert lookups == [[{"type": "Image", "imageId": n} for n in (1, 2, 3, 4)]], lookups
+            sources = {row["collectionItemId"]: row["source"] for row in adders["adders"]}
+            assert sources == {9001: "owner", 9002: "collaborator", 9003: "other", 9004: "other"}, sources
+            assert (adders["checked"], adders["images"], adders["items"], adders["complete"]) == (4, 6, 6, False), adders
+            assert adders["write"] == "Review" and adders["collaborators"] == 1 and adders["ownerId"] == 7, adders
+            people = {person["id"]: (person["name"], person["role"]) for person in adders["people"]}
+            assert people == {7: ("Owner", None), 9: ("Helper", "Manager"), 77: ("Friend", None),
+                              11: ("Alpha", None)}, people
+            assert adders["error"] is None and adders["chunk"] == 4 and adders["round"] == 500, adders
+            # Without "more", the answer comes from memory.
+            FakeClient.batches = []
+            assert call(f"/api/collectalytics/adders?id={OWNED}")[1]["checked"] == 4
+            assert FakeClient.batches == [], FakeClient.batches
+            # "More" checks the next batch only; usernames already known are not asked again.
+            status, adders = call(f"/api/collectalytics/adders?id={OWNED}&more=1")
+            assert status == 200 and adders["complete"] and adders["checked"] == 6, adders
+            sources = {row["collectionItemId"]: row["source"] for row in adders["adders"]}
+            assert sources[9005] == "other" and sources[9006] == "unknown", sources
+            assert FakeClient.batches == [("collection.getUserCollectionItemsByItem",
+                                           [{"type": "Image", "imageId": 5}, {"type": "Image", "imageId": 6}])], FakeClient.batches
+            # Nothing is left, so more asks nothing.
+            FakeClient.batches = []
+            assert call(f"/api/collectalytics/adders?id={OWNED}&more=1")[0] == 200 and FakeClient.batches == []
+            # The lookup survives a reread of the items. Who added an item never changes, so a
+            # refresh keeps what is known and only asks again where Civitai named nobody.
+            stats.reports.pop((7, OWNED))
+            assert call(f"/api/collectalytics/adders?id={OWNED}")[1]["checked"] == 6 and FakeClient.batches == []
+            assert call(f"/api/collectalytics/adders?id={OWNED}&refresh=1")[1]["checked"] == 6
+            retried = [payloads for name, payloads in FakeClient.batches if name == "collection.getUserCollectionItemsByItem"]
+            assert retried == [[{"type": "Image", "imageId": 6}]], retried
+            # Read only.
+            assert all(name.split(".")[1].startswith("get") for name, _ in FakeClient.calls), FakeClient.calls
+            assert FakeClient.writes == []
+            # Civitai failing mid-read is reported, not fatal; nothing is made up.
+            def failing(self, procedure, payloads):
+                raise server.CivitaiHTTPError(500, "busy")
+            with patch.object(FakeClient, "batch_query_optional", failing):
+                status, adders = call(f"/api/collectalytics/adders?id={OWNED}&refresh=1")
+            assert status == 200 and adders["checked"] == 5 and "stopped answering" in adders["error"], adders
+            # A read that spans a change of account is refused and not kept.
+            accounts = iter([7, 9])
+            with patch.object(server, "connected_user_id", lambda: next(accounts)):
+                status, answer = call(f"/api/collectalytics/adders?id={OWNED}&refresh=1")
+            assert status == 409 and (7, OWNED) not in stats.attributions, answer
+        # A followed collection: Civitai names nobody unless following lets the account add.
+        # Then it is reported unavailable once, and nothing more is asked until a refresh.
+        with patch.object(collectalytics, "ATTRIBUTION_INTERVAL", 0):
+            FakeClient.batches = []
+            status, followed = call(f"/api/collectalytics/adders?id={FOLLOWED}")
+            assert status == 200 and followed["available"] is False and followed["owned"] is False, followed
+            assert followed["ownerName"] == "Curator" and followed["ownerId"] == 55, followed
+            FakeClient.batches = []
+            status, followed = call(f"/api/collectalytics/adders?id={FOLLOWED}&more=1")
+            assert status == 200 and followed["available"] is False and FakeClient.batches == [], FakeClient.batches
+            # Where it does answer, a follower sees the same split, against the owner's id.
+            FakeClient.adders[7] = [{"collectionId": FOLLOWED, "addedById": 55}]
+            status, followed = call(f"/api/collectalytics/adders?id={FOLLOWED}&refresh=1")
+            assert status == 200 and followed["available"] is True, followed
+            assert followed["adders"] == [{"collectionItemId": 9007, "adderId": 55, "source": "owner"}], followed
+        signed_in["value"] = False
+        assert call(f"/api/collectalytics/adders?id={OWNED}")[0] == 401
+        signed_in["value"] = True
+
+        # Kept on this computer: a new run asks Civitai nothing for what it already knows.
+        import tempfile
+        from pathlib import Path
+        store = Path(tempfile.mkdtemp(prefix="ca-adders-")) / "collectalytics-adders.json"
+        first = Collectalytics(social=lambda: server.collectalytics_client(), store=store)
+        with patch.object(server, "COLLECTALYTICS", first), \
+                patch.object(collectalytics, "ATTRIBUTION_CHUNK", 6), \
+                patch.object(collectalytics, "ATTRIBUTION_INTERVAL", 0):
+            FakeClient.batches = []
+            status, saved = call(f"/api/collectalytics/adders?id={OWNED}")
+            assert status == 200 and saved["checked"] == 6, saved
+        kept = json.loads(store.read_text(encoding="utf-8"))
+        assert kept["accounts"]["7"][str(OWNED)]["adders"] == {
+            "9001": 7, "9002": 9, "9003": 77, "9004": 11, "9005": 77, "9006": None}, kept
+        assert kept["usernames"]["77"] == "Friend", kept["usernames"]
+        second = Collectalytics(social=lambda: server.collectalytics_client(), store=store)
+        with patch.object(server, "COLLECTALYTICS", second), \
+                patch.object(collectalytics, "ATTRIBUTION_INTERVAL", 0):
+            FakeClient.batches = []
+            status, again = call(f"/api/collectalytics/adders?id={OWNED}")
+            assert status == 200 and again["checked"] == 6 and FakeClient.batches == [], FakeClient.batches
+            assert {person["id"]: person["name"] for person in again["people"]}[77] == "Friend", again["people"]
+            # Another account sees none of it.
+            signed_in["id"] = 8
+            FakeClient.batches = []
+            status, other = call(f"/api/collectalytics/adders?id={OWNED}")
+            assert status == 200 and any(name == "collection.getUserCollectionItemsByItem"
+                                         for name, _ in FakeClient.batches), FakeClient.batches
+            assert set(json.loads(store.read_text(encoding="utf-8"))["accounts"]) == {"7", "8"}
+            signed_in["id"] = 7
+        # An unreadable file starts empty instead of failing.
+        store.write_text("{not json", encoding="utf-8")
+        broken = Collectalytics(social=lambda: server.collectalytics_client(), store=store)
+        assert broken._load_adders(7, OWNED) == {}
 
         # Civitai refusing access is the usual renew-your-connection answer.
         def refused(self, procedure, payload):

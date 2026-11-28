@@ -1,7 +1,9 @@
 """Statistics for a collection the signed-in account owns or follows.
 
-Everything is read through the signed-in tRPC client and kept in memory only: a
-collection's contents are Civitai's to keep, and a read is cheap enough to repeat.
+Everything is read through the signed-in tRPC client and kept in memory: a collection's
+contents are Civitai's to keep, and a read is cheap enough to repeat. The one exception is
+who added each item of an owned collection, which is slow to look up and never changes for
+an item; that is kept on this computer, per account, so it is looked up once.
 The page does the counting, so days follow the reader's own time zone.
 
 From Civitai's source (Oct 2026):
@@ -28,7 +30,19 @@ From Civitai's source (Oct 2026):
   item (``addedById``) is not in that answer.
 - ``collection.getUserCollectionItemsByItem`` lists, for one image, its rows in every
   collection the account owns or may add to, whatever their status, with ``addedById``.
-  That names the submitter; ``user.getCreator`` with ``id`` gives their username.
+  That names the submitter; ``user.getCreator`` with ``id`` gives their username. "May add
+  to" is any contributor row with ADD, ADD_REVIEW or MANAGE: collaborators, and also anyone
+  following a collection whose ``write`` is ``Review`` or ``Public``, since following one
+  grants that. A follower of any other collection gets no rows for it.
+- Accepting changes the item in place: ``addedById`` and ``createdAt`` stay the submitter's
+  and the submission's, ``status`` becomes ``ACCEPTED`` and ``reviewedById`` and
+  ``reviewedAt`` are stamped. No read the account may make returns those stamps or the
+  earlier status: the accepted listing has neither, and the lookup above selects
+  ``collectionId``, ``addedById`` and ``tagId`` only. Owners, managers and collaborators add
+  straight to ``ACCEPTED`` (``submissionStatus``), so an item added by someone else is not
+  proof of a review either: they may have been a collaborator then, or the collection may
+  have let anyone add. Who added what is therefore reported as who added it, never as
+  "accepted submissions". ``getById`` lists the current collaborators as ``{userId, role}``.
 - ``collection.updateCollectionItemsStatus`` with ``ACCEPTED`` accepts, for the owner or a
   manager, and notifies the submitter. Comments go through ``commentv2.upsert``; Civitai's
   editor writes an @mention as a ``data-type="mention"`` span with ``data-id="mention:ID"``,
@@ -39,6 +53,9 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import html
+import json
+import os
+from pathlib import Path
 import re
 import threading
 import time
@@ -58,6 +75,12 @@ CACHE_SECONDS = 300
 # is read whole up to 1,000 items; a longer one is reported as truncated.
 REVIEW_CACHE_SECONDS = 60
 MAX_REVIEW_PAGES = 10
+# Who added each item is looked up per image, newest added first. Civitai runs every lookup
+# in a batch on its own, so each call to this app asks for one small batch, and lookups
+# from the whole app are spaced out. The page asks again for each batch, up to a round.
+ATTRIBUTION_CHUNK = 50
+ATTRIBUTION_INTERVAL = 1.0
+ATTRIBUTION_ROUND = 500
 # Review stills are shown larger, at 3:4.
 REVIEW_THUMB_WIDTH = 450
 COMMENT_MAX = 2000
@@ -275,9 +298,13 @@ def followers_from(contributors: int | None, collaborators: int) -> int | None:
 
 
 class Collectalytics:
-    def __init__(self, social):
+    def __init__(self, social, store: Path | None = None):
         # Returns a signed-in client, or raises PermissionError when there is none.
         self.social = social
+        # Where who-added-what is kept between runs; None keeps it in memory only.
+        self.store = Path(store) if store else None
+        self.stored: dict | None = None
+        self.store_lock = threading.RLock()
         self.lock = threading.Lock()
         # By account: when the list was read and the collections in it.
         self.choices: dict[int | None, tuple[float, list[dict]]] = {}
@@ -292,6 +319,11 @@ class Collectalytics:
         self.details: dict[int, tuple[float, dict]] = {}
         # Review queues, by account and collection id, like the reports.
         self.queues: dict[tuple[int | None, int], tuple[float, dict]] = {}
+        # Who added which item, by account and collection id: the adder by collection item
+        # id (None when Civitai named nobody), how many steps were read and the last error.
+        self.attributions: dict[tuple[int | None, int], dict] = {}
+        # When the next lookup of who added what may go out, for the whole app.
+        self.next_lookup = 0.0
         # Usernames by user id, for submitters; a username rarely changes.
         self.usernames: dict[int, str | None] = {}
 
@@ -431,34 +463,219 @@ class Collectalytics:
                      if entry["collectionItemId"] == collection_item_id), None)
         return comment_html(str(template or "")[:COMMENT_MAX], queue["collection"], item)
 
+    def attribution(self, user_id: int | None, collection_id: int, more: bool = False,
+                    refresh: bool = False) -> dict:
+        """Who added the accepted items of a collection the account owns or follows. Read only.
+
+        Civitai answers for the owner, collaborators and followers of a collection that
+        takes submissions or lets anyone add. For anyone else it names nobody, so once a
+        lookup has named nobody at all the collection is reported unavailable and no more
+        is asked until a refresh.
+
+        Classified by who added each item, against the owner and today's collaborators:
+        Civitai keeps no readable record of which items were reviewed. Images are looked
+        up newest added first, one batch of ``ATTRIBUTION_CHUNK`` per call: the first call
+        for a collection, then each call with ``more``. Lookups are at least
+        ``ATTRIBUTION_INTERVAL`` apart across the app. Anything not looked up, or that
+        Civitai named nobody for, stays unknown.
+        """
+        collection_id = int(collection_id)
+        choice = next((entry for entry in self.collections(user_id)
+                       if entry["id"] == collection_id), None)
+        if choice is None:
+            raise NotListed("That collection is not one you own or follow")
+        with self.lock:
+            lock = self.report_locks.setdefault((user_id, collection_id, "adders"),
+                                                threading.Lock())
+        with lock:
+            report = self.report(user_id, collection_id)
+            key = (user_id, collection_id)
+            cached = self.attributions.get(key)
+            # Who added an item never changes, so what was looked up is kept, here and on
+            # disk; only the classification follows the current report. A refresh retries
+            # the items Civitai named nobody for.
+            if cached is None:
+                cached = {"adders": self._load_adders(user_id, collection_id), "error": None,
+                          "steps": 0}
+            if refresh:
+                cached = {**cached, "steps": 0, "error": None, "adders": {
+                    item: adder for item, adder in cached["adders"].items() if adder is not None}}
+            images = sorted((item for item in report["items"]
+                             if item["kind"] == "image" and item["itemId"]),
+                            key=lambda item: (item["addedAt"] or "", item["collectionItemId"]),
+                            reverse=True)
+            pending = [item for item in images if item["collectionItemId"] not in cached["adders"]]
+            if pending and not self._unavailable(cached) and (cached["steps"] == 0 or more):
+                cached["steps"] += 1
+                cached["error"] = None
+                client = self.social()
+                self._pace()
+                found: dict[int, int | None] = {}
+                try:
+                    self._adders(client, collection_id, pending[:ATTRIBUTION_CHUNK], found,
+                                 size=ATTRIBUTION_CHUNK)
+                except Exception:
+                    cached["error"] = ("Civitai stopped answering who added the items. What "
+                                       "was read is shown; try again later.")
+                cached["adders"].update(found)
+                self._save_adders(user_id, collection_id, cached["adders"])
+                try:
+                    self._usernames(client, {adder for adder in found.values()
+                                             if adder is not None})
+                    self._save_adders(user_id, collection_id, cached["adders"])
+                except Exception:
+                    cached["error"] = ("Civitai stopped answering who added the items. What "
+                                       "was read is shown; try again later.")
+            self.attributions[key] = cached
+            owner_id = choice.get("ownerId")
+            if owner_id is None and choice["owned"]:
+                owner_id = user_id
+            return self._attribution_answer(report, cached, len(images), owner_id)
+
+    @staticmethod
+    def _unavailable(cached: dict) -> bool:
+        """Looked up, and Civitai named nobody: it does not tell this account."""
+        return bool(cached["adders"]) and all(adder is None for adder in cached["adders"].values())
+
+    # -- who added what, kept on this computer ------------------------------------------
+
+    def _stored(self) -> dict:
+        """The saved lookups, read once. A missing or unreadable file starts empty."""
+        if self.stored is None:
+            self.stored = {"version": 1, "accounts": {}, "usernames": {}}
+            if self.store and self.store.exists():
+                try:
+                    value = json.loads(self.store.read_text(encoding="utf-8"))
+                    if isinstance(value, dict) and value.get("version") == 1:
+                        self.stored = {"version": 1,
+                                       "accounts": dict(value.get("accounts") or {}),
+                                       "usernames": dict(value.get("usernames") or {})}
+                except (OSError, ValueError):
+                    pass
+            with self.lock:
+                for user, name in self.stored["usernames"].items():
+                    if _int(user) is not None:
+                        self.usernames.setdefault(int(user), name or None)
+        return self.stored
+
+    def _load_adders(self, user_id: int | None, collection_id: int) -> dict[int, int | None]:
+        with self.store_lock:
+            saved = self._stored()["accounts"].get(str(user_id), {}).get(str(collection_id), {})
+        return {int(item): _int(adder) for item, adder in (saved.get("adders") or {}).items()
+                if _int(item) is not None}
+
+    def _save_adders(self, user_id: int | None, collection_id: int,
+                     adders: dict[int, int | None]) -> None:
+        with self.store_lock:
+            self._write_adders(user_id, collection_id, adders)
+
+    def _write_adders(self, user_id: int | None, collection_id: int,
+                      adders: dict[int, int | None]) -> None:
+        stored = self._stored()
+        account = stored["accounts"].setdefault(str(user_id), {})
+        if adders:
+            account[str(collection_id)] = {
+                "adders": {str(item): adder for item, adder in adders.items()},
+                "updatedAt": datetime.now(timezone.utc).isoformat()}
+        else:
+            account.pop(str(collection_id), None)
+        with self.lock:
+            stored["usernames"] = {str(user): name for user, name in self.usernames.items()}
+        if not self.store:
+            return
+        try:
+            self.store.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.store.with_suffix(self.store.suffix + ".tmp")
+            temporary.write_text(json.dumps(stored, separators=(",", ":")), encoding="utf-8")
+            os.replace(temporary, self.store)
+        except OSError:
+            # Kept in memory; the next lookup tries to save again.
+            pass
+
+    def _pace(self) -> None:
+        """Wait for this lookup's turn, so lookups never come faster than the interval."""
+        with self.lock:
+            now = time.monotonic()
+            turn = max(now, self.next_lookup)
+            self.next_lookup = turn + ATTRIBUTION_INTERVAL
+        if turn > now:
+            time.sleep(turn - now)
+
+    def _attribution_answer(self, report: dict, cached: dict, images: int,
+                            owner_id: int | None) -> dict:
+        collection = report["collection"]
+        roles = {entry["userId"]: entry["role"] for entry in report.get("collaboratorRoles") or []}
+        adders, people = [], {}
+        current = {item["collectionItemId"] for item in report["items"]}
+        with self.lock:
+            for collection_item_id, adder in cached["adders"].items():
+                if collection_item_id not in current:
+                    continue
+                if adder is None:
+                    source = "unknown"
+                elif adder == owner_id:
+                    source = "owner"
+                elif adder in roles:
+                    source = "collaborator"
+                else:
+                    source = "other"
+                adders.append({"collectionItemId": collection_item_id, "adderId": adder,
+                               "source": source})
+                if adder is not None and adder not in people:
+                    name = self.usernames.get(adder)
+                    people[adder] = {"id": adder, "name": name,
+                                     "profileUrl": profile_url(name) if name else None,
+                                     "role": roles.get(adder)}
+        return {"collectionId": collection["id"], "write": collection.get("write"),
+                "owned": bool(collection.get("owned")), "ownerName": collection.get("ownerName"),
+                "available": not self._unavailable(cached), "ownerId": owner_id, "collaborators": len(roles), "items": len(report["items"]),
+                "images": images, "checked": len(adders),
+                "complete": len(adders) >= images, "chunk": ATTRIBUTION_CHUNK,
+                "round": ATTRIBUTION_ROUND,
+                "adders": adders, "people": list(people.values()), "error": cached["error"],
+                "reportFetchedAt": report["fetchedAt"],
+                "fetchedAt": datetime.now(timezone.utc).isoformat()}
+
+    @staticmethod
+    def _adders(client, collection_id: int, images: list[dict],
+                adders: dict[int, int | None] | None = None,
+                size: int = 100) -> dict[int, int | None]:
+        """Who added each image, by collection item id; None where Civitai names nobody.
+
+        Batches answered before a failure stay in ``adders``.
+        """
+        adders = {} if adders is None else adders
+        for start in range(0, len(images), size):
+            chunk = images[start:start + size]
+            values = client.batch_query_optional(
+                "collection.getUserCollectionItemsByItem",
+                [{"type": "Image", "imageId": item["itemId"]} for item in chunk])
+            for item, value in zip(chunk, values):
+                row = next((row for row in value or [] if isinstance(row, dict)
+                            and _int(row.get("collectionId")) == collection_id), None)
+                adders[item["collectionItemId"]] = _int(row.get("addedById")) if row else None
+        return adders
+
+    def _usernames(self, client, ids: set[int]) -> None:
+        with self.lock:
+            missing = sorted(set(ids) - set(self.usernames))
+        for start in range(0, len(missing), 100):
+            chunk = missing[start:start + 100]
+            values = client.batch_query_optional("user.getCreator",
+                                                 [{"id": value} for value in chunk])
+            with self.lock:
+                for adder, value in zip(chunk, values):
+                    name = _text(value.get("username")) if isinstance(value, dict) else ""
+                    self.usernames[adder] = name or None
+
     def _submitters(self, client, collection_id: int, items: list[dict]) -> None:
         """Who added each image, where Civitai says. Left unknown on any failure."""
         images = [item for item in items if item["kind"] == "image" and item["itemId"]]
         for item in items:
             item.update(submitterId=None, submitter=None, submitterProfileUrl=None)
         try:
-            adders: dict[int, int] = {}
-            for start in range(0, len(images), 100):
-                chunk = images[start:start + 100]
-                values = client.batch_query_optional(
-                    "collection.getUserCollectionItemsByItem",
-                    [{"type": "Image", "imageId": item["itemId"]} for item in chunk])
-                for item, value in zip(chunk, values):
-                    row = next((row for row in value or [] if isinstance(row, dict)
-                                and _int(row.get("collectionId")) == collection_id), None)
-                    adder = _int(row.get("addedById")) if row else None
-                    if adder is not None:
-                        adders[item["collectionItemId"]] = adder
-            with self.lock:
-                missing = sorted({adder for adder in adders.values()} - set(self.usernames))
-            for start in range(0, len(missing), 100):
-                chunk = missing[start:start + 100]
-                values = client.batch_query_optional("user.getCreator",
-                                                     [{"id": value} for value in chunk])
-                with self.lock:
-                    for adder, value in zip(chunk, values):
-                        name = _text(value.get("username")) if isinstance(value, dict) else ""
-                        self.usernames[adder] = name or None
+            adders = self._adders(client, collection_id, images)
+            self._usernames(client, {adder for adder in adders.values() if adder is not None})
         except Exception:
             return
         with self.lock:
@@ -510,6 +727,10 @@ class Collectalytics:
         with self.lock:
             self.reports.pop((user_id, int(collection_id)), None)
             self.queues.pop((user_id, int(collection_id)), None)
+            self.attributions.pop((user_id, int(collection_id)), None)
+        # A read that spanned a change of account is not kept on disk either.
+        if self.stored is not None or (self.store and self.store.exists()):
+            self._save_adders(user_id, int(collection_id), {})
 
     @staticmethod
     def _items(client, collection_id: int, statuses=("ACCEPTED",), extra=None,
@@ -543,7 +764,7 @@ class Collectalytics:
     def _detail(client, collection_id: int, choice: dict) -> dict:
         """Owner name, description and followers. Missing pieces are left unknown."""
         detail = {"collection": {}, "followers": None, "contributors": None,
-                  "collaborators": 0}
+                  "collaborators": 0, "collaboratorRoles": []}
         owner_id = choice.get("ownerId")
         try:
             value = client.query("collection.getById", {"id": collection_id})
@@ -557,6 +778,10 @@ class Collectalytics:
             }
             collaborators = value.get("collaborators")
             detail["collaborators"] = len(collaborators) if isinstance(collaborators, list) else 0
+            detail["collaboratorRoles"] = [
+                {"userId": _int(row.get("userId")), "role": _text(row.get("role")) or None}
+                for row in collaborators or [] if isinstance(row, dict)
+                and _int(row.get("userId")) is not None]
         except Exception:
             pass
         if owner_id is None:
