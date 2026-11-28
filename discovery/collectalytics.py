@@ -43,6 +43,13 @@ From Civitai's source (Oct 2026):
   proof of a review either: they may have been a collaborator then, or the collection may
   have let anyone add. Who added what is therefore reported as who added it, never as
   "accepted submissions". ``getById`` lists the current collaborators as ``{userId, role}``.
+- Rejecting is in place too: ``status`` becomes ``REJECTED``, with an optional
+  ``rejectionReason`` (``OffTopic``, ``WrongFormat``, ``Duplicate``, ``Quality``,
+  ``RulesViolation``; ``Other`` and ``Automated`` only from Civitai's automated review). The
+  review read, ``statuses: ["REJECTED"]`` with ``forReview: true``, lists them with that
+  reason for the owner and managers only; anyone else gets FORBIDDEN. Who rejected and when
+  are not readable. A rejected item that is later removed is deleted outright, and an
+  automatically featured item that is removed is kept as ``REJECTED`` with no reason.
 - ``collection.updateCollectionItemsStatus`` with ``ACCEPTED`` accepts, for the owner or a
   manager, and notifies the submitter. Comments go through ``commentv2.upsert``; Civitai's
   editor writes an @mention as a ``data-type="mention"`` span with ``data-id="mention:ID"``,
@@ -75,6 +82,8 @@ CACHE_SECONDS = 300
 # is read whole up to 1,000 items; a longer one is reported as truncated.
 REVIEW_CACHE_SECONDS = 60
 MAX_REVIEW_PAGES = 10
+# Rejected submissions are read whole up to 1,000; a longer list is reported as truncated.
+MAX_REJECTED_PAGES = 10
 # Who added each item is looked up per image, newest added first. Civitai runs every lookup
 # in a batch on its own, so each call to this app asks for one small batch, and lookups
 # from the whole app are spaced out. The page asks again for each batch, up to a round.
@@ -248,6 +257,9 @@ def item_entry(row: object, width: int = THUMB_WIDTH) -> dict | None:
         "thumbUrl": thumb_url(_text(data.get("url")), media, width) if kind == "image" else None,
         "duration": video_duration(data) if media == "video" else None,
     }
+    # Only the review read carries it.
+    if "rejectionReason" in row:
+        entry["rejectionReason"] = _text(row.get("rejectionReason")) or None
     if kind == "image" and item_id:
         entry["url"] = image_url(item_id)
     return entry
@@ -324,6 +336,9 @@ class Collectalytics:
         self.attributions: dict[tuple[int | None, int], dict] = {}
         # When the next lookup of who added what may go out, for the whole app.
         self.next_lookup = 0.0
+        # Rejected submissions, by account and collection id, like the reports: when read
+        # and the answer, which says unavailable when Civitai refused.
+        self.rejected: dict[tuple[int | None, int], tuple[float, dict]] = {}
         # Usernames by user id, for submitters; a username rarely changes.
         self.usernames: dict[int, str | None] = {}
 
@@ -463,6 +478,45 @@ class Collectalytics:
                      if entry["collectionItemId"] == collection_item_id), None)
         return comment_html(str(template or "")[:COMMENT_MAX], queue["collection"], item)
 
+    def rejections(self, user_id: int | None, collection_id: int,
+                   refresh: bool = False) -> dict:
+        """Rejected submissions with their reasons. Read only.
+
+        Civitai lists them only to the owner and managers; for anyone else the answer is
+        "unavailable", kept like a read so it is not asked again until a refresh. Who
+        submitted each one comes through ``attribution``, which looks these up too.
+        """
+        collection_id = int(collection_id)
+        choice = next((entry for entry in self.collections(user_id)
+                       if entry["id"] == collection_id), None)
+        if choice is None:
+            raise NotListed("That collection is not one you own or follow")
+        with self.lock:
+            lock = self.report_locks.setdefault((user_id, collection_id, "rejected"),
+                                                threading.Lock())
+        with lock:
+            cached = self.rejected.get((user_id, collection_id))
+            if cached and not refresh and time.monotonic() - cached[0] < CACHE_SECONDS:
+                return cached[1]
+            client = self.social()
+            try:
+                items, pages, truncated = self._items(
+                    client, collection_id, statuses=["REJECTED"], extra={"forReview": True},
+                    max_pages=MAX_REJECTED_PAGES)
+                answer = {"available": True, "items": [
+                    {key: item.get(key) for key in (
+                        "collectionItemId", "kind", "mediaType", "itemId", "addedAt",
+                        "creatorId", "creator", "rejectionReason")} for item in items],
+                    "pages": pages, "truncated": truncated}
+            except CivitaiHTTPError as error:
+                if error.status != 403:
+                    raise
+                answer = {"available": False, "items": [], "pages": 0, "truncated": False}
+            answer = {"collectionId": collection_id, **answer,
+                      "fetchedAt": datetime.now(timezone.utc).isoformat()}
+            self.rejected[(user_id, collection_id)] = (time.monotonic(), answer)
+            return answer
+
     def attribution(self, user_id: int | None, collection_id: int, more: bool = False,
                     refresh: bool = False) -> dict:
         """Who added the accepted items of a collection the account owns or follows. Read only.
@@ -504,7 +558,14 @@ class Collectalytics:
                              if item["kind"] == "image" and item["itemId"]),
                             key=lambda item: (item["addedAt"] or "", item["collectionItemId"]),
                             reverse=True)
-            pending = [item for item in images if item["collectionItemId"] not in cached["adders"]]
+            # Rejected submissions already read are looked up with the accepted items.
+            rejected_read = self.rejected.get(key)
+            rejected = [item for item in (rejected_read[1]["items"] if rejected_read else [])
+                        if item["kind"] == "image" and item["itemId"]]
+            pool = sorted(images + rejected,
+                          key=lambda item: (item["addedAt"] or "", item["collectionItemId"]),
+                          reverse=True)
+            pending = [item for item in pool if item["collectionItemId"] not in cached["adders"]]
             if pending and not self._unavailable(cached) and (cached["steps"] == 0 or more):
                 cached["steps"] += 1
                 cached["error"] = None
@@ -530,7 +591,7 @@ class Collectalytics:
             owner_id = choice.get("ownerId")
             if owner_id is None and choice["owned"]:
                 owner_id = user_id
-            return self._attribution_answer(report, cached, len(images), owner_id)
+            return self._attribution_answer(report, cached, len(images), owner_id, rejected)
 
     @staticmethod
     def _unavailable(cached: dict) -> bool:
@@ -602,11 +663,13 @@ class Collectalytics:
             time.sleep(turn - now)
 
     def _attribution_answer(self, report: dict, cached: dict, images: int,
-                            owner_id: int | None) -> dict:
+                            owner_id: int | None, rejected: list[dict] | None = None) -> dict:
         collection = report["collection"]
         roles = {entry["userId"]: entry["role"] for entry in report.get("collaboratorRoles") or []}
         adders, people = [], {}
-        current = {item["collectionItemId"] for item in report["items"]}
+        accepted_ids = {item["collectionItemId"] for item in report["items"]}
+        rejected_ids = {item["collectionItemId"] for item in rejected or []}
+        current = accepted_ids | rejected_ids
         with self.lock:
             for collection_item_id, adder in cached["adders"].items():
                 if collection_item_id not in current:
@@ -626,11 +689,17 @@ class Collectalytics:
                     people[adder] = {"id": adder, "name": name,
                                      "profileUrl": profile_url(name) if name else None,
                                      "role": roles.get(adder)}
+        checked = sum(1 for row in adders if row["collectionItemId"] in accepted_ids)
+        rejected_checked = sum(1 for row in adders if row["collectionItemId"] in rejected_ids)
+        rejected_images = sum(1 for item in rejected or [] if item["kind"] == "image" and item["itemId"])
         return {"collectionId": collection["id"], "write": collection.get("write"),
                 "owned": bool(collection.get("owned")), "ownerName": collection.get("ownerName"),
-                "available": not self._unavailable(cached), "ownerId": owner_id, "collaborators": len(roles), "items": len(report["items"]),
-                "images": images, "checked": len(adders),
-                "complete": len(adders) >= images, "chunk": ATTRIBUTION_CHUNK,
+                "available": not self._unavailable(cached), "ownerId": owner_id,
+                "collaborators": len(roles), "items": len(report["items"]),
+                "images": images, "checked": checked,
+                "rejectedImages": rejected_images, "rejectedChecked": rejected_checked,
+                "complete": checked >= images and rejected_checked >= rejected_images,
+                "chunk": ATTRIBUTION_CHUNK,
                 "round": ATTRIBUTION_ROUND,
                 "adders": adders, "people": list(people.values()), "error": cached["error"],
                 "reportFetchedAt": report["fetchedAt"],
@@ -728,6 +797,7 @@ class Collectalytics:
             self.reports.pop((user_id, int(collection_id)), None)
             self.queues.pop((user_id, int(collection_id)), None)
             self.attributions.pop((user_id, int(collection_id)), None)
+            self.rejected.pop((user_id, int(collection_id)), None)
         # A read that spanned a change of account is not kept on disk either.
         if self.stored is not None or (self.store and self.store.exists()):
             self._save_adders(user_id, int(collection_id), {})

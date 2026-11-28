@@ -184,7 +184,14 @@ export function itemCategory(item, row) {
   return item.creatorId != null && item.creatorId === row.adderId ? 'self' : 'recommended';
 }
 
-export function attribution(items, answer) {
+// Civitai's rejection reasons, as a reviewer sees them; Other and Automated come only from
+// its automated review.
+export const REJECTION_REASONS = {
+  OffTopic: 'Off topic', WrongFormat: 'Wrong format', Duplicate: 'Duplicate', Quality: 'Quality',
+  RulesViolation: 'Rules violation', Other: 'Other (automated)', Automated: 'Automated review', none: 'No reason given',
+};
+
+export function attribution(items, answer, rejected = []) {
   const counts = Object.fromEntries(CATEGORIES.map(category => [category, 0]));
   const looked = new Map((answer?.adders || []).map(row => [row.collectionItemId, row]));
   const people = new Map((answer?.people || []).map(person => [person.id, person]));
@@ -197,16 +204,35 @@ export function attribution(items, answer) {
     categories.set(item.collectionItemId, category);
     if (category !== 'recommended' && category !== 'self') continue;
     if (!others.has(row.adderId)) {
-      const person = people.get(row.adderId) || {};
-      others.set(row.adderId, { id: row.adderId, name: person.name || `User ${row.adderId}`,
-        profileUrl: person.profileUrl || null, count: 0, self: 0, recommended: 0 });
+      others.set(row.adderId, other(row.adderId));
     }
     const entry = others.get(row.adderId);
     entry.count += 1;
     entry[category] += 1;
   }
-  const ranked = [...others.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
-  return { counts, total: items.length, categories, ranked, unique: others.size };
+  function other(id) {
+    const person = people.get(id) || {};
+    return { id, name: person.name || `User ${id}`, profileUrl: person.profileUrl || null,
+      count: 0, self: 0, recommended: 0, rejected: 0 };
+  }
+  // Rejected submissions, by submitter where Civitai named one. Nothing is left out: the
+  // owner's and collaborators' own are counted and reported apart from other accounts'.
+  const reasons = new Map();
+  const rejections = { total: rejected.length, fromOthers: 0, adderUnknown: 0, fromInside: 0 };
+  for (const item of rejected) {
+    const reason = item.rejectionReason && REJECTION_REASONS[item.rejectionReason] ? item.rejectionReason : 'none';
+    reasons.set(reason, (reasons.get(reason) || 0) + 1);
+    const row = looked.get(item.collectionItemId);
+    if (!row || row.adderId == null) { rejections.adderUnknown += 1; continue; }
+    if (row.source !== 'other') { rejections.fromInside += 1; continue; }
+    if (!others.has(row.adderId)) others.set(row.adderId, other(row.adderId));
+    others.get(row.adderId).rejected += 1;
+    rejections.fromOthers += 1;
+  }
+  rejections.reasons = [...reasons].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const ranked = [...others.values()].sort((a, b) => b.count + b.rejected - a.count - a.rejected
+    || b.count - a.count || a.name.localeCompare(b.name));
+  return { counts, total: items.length, categories, ranked, unique: ranked.length, rejections };
 }
 
 // The snippet as Civitai-safe HTML and as plain text. Only tags that survive the
@@ -336,7 +362,7 @@ export function mountCollectalytics() {
         (report.truncated ? ' This collection is larger than the app reads at once, so only the most recently added items are counted.' : ''));
       render();
       loadReview(token, report.collection, refresh);
-      loadAdders(token, report.collection, refresh);
+      loadInsights(token, report.collection, refresh);
     } catch (error) {
       if (token !== state.loading) return;
       message(error.message, true);
@@ -361,6 +387,22 @@ export function mountCollectalytics() {
   // Stacked from the baseline up. Items not looked up yet stay in the default blue.
   const STACK = ['owner', 'collaborator', 'recommended', 'self', 'unknown'];
   const stackOf = category => (category === 'unchecked' ? 'owner' : category);
+
+  // Rejected submissions first, where Civitai lists them, so their submitters are looked up
+  // with everything else. A refusal or failure only leaves rejections out.
+  async function loadInsights(token, collection, refresh) {
+    state.rejections = null;
+    state.adders = null;
+    $('caAddersPanel').classList.remove('hidden');
+    showAddersLoading();
+    try {
+      const answer = await api(`/api/collectalytics/rejections?id=${collection.id}${refresh ? '&refresh=1' : ''}`, { timeoutMs: 120000 });
+      if (token === state.loading) state.rejections = answer;
+    } catch (_) {
+      // Rejections are extra; the rest of the panel does without them.
+    }
+    if (token === state.loading) loadAdders(token, collection, refresh);
+  }
 
   // Looked up for every collection, owned or followed, after the statistics. Civitai only
   // answers where the account may add or manage; elsewhere the server says unavailable.
@@ -416,7 +458,7 @@ export function mountCollectalytics() {
 
   function renderAdders() {
     const answer = state.adders;
-    const summary = attribution(state.report.items, answer);
+    const summary = attribution(state.report.items, answer, state.rejections?.available ? state.rejections.items : []);
     const { counts, total } = summary;
     const pct = value => `${(value / (total || 1) * 100).toFixed(1)}%`;
     const remaining = answer.images - answer.checked;
@@ -443,8 +485,9 @@ export function mountCollectalytics() {
       renderDays();
       return;
     }
+    const rejectedProgress = answer.rejectedImages ? ` Submitters of ${number(answer.rejectedChecked)} of ${number(answer.rejectedImages)} rejected items checked.` : '';
     addersNote((busy ? `Checking who added each item… ${number(answer.checked)} of ${number(total)} so far, newest added first.`
-      : `${number(answer.checked)} of ${number(total)} items checked, newest added first.`) +
+      : `${number(answer.checked)} of ${number(total)} items checked, newest added first.`) + rejectedProgress +
       (total - answer.images ? ` ${number(total - answer.images)} ${total - answer.images === 1 ? 'is not an image and is' : 'are not images and are'} not looked up.` : '') +
       (answer.error ? ` ${answer.error}` : ''), !!answer.error);
     const more = $('caAddersMore');
@@ -471,6 +514,7 @@ export function mountCollectalytics() {
       legend.append(entry);
     }
     $('caAddersShare').replaceChildren(bar, legend);
+    renderRejections(summary, answer);
     renderSubmitters(summary);
     $('caAddersCaveat').textContent = caveat(answer);
     // The day chart above fills in by category as batches arrive.
@@ -486,12 +530,48 @@ export function mountCollectalytics() {
       : 'This collection doesn’t take submissions for review now, so items from other accounts may have been added directly.';
   }
 
+  // Only where Civitai lists rejections: how many, how many of the submissions from other
+  // accounts were accepted, and the reasons given.
+  function showsRejections() {
+    return !!state.rejections?.available && state.rejections.items.length > 0;
+  }
+
+  function renderRejections(summary, answer) {
+    const block = $('caRejections');
+    const listed = state.rejections?.available;
+    block.classList.toggle('hidden', !listed);
+    if (!listed) return;
+    const { rejections, counts } = summary;
+    if (!rejections.total) {
+      $('caRejectionsNote').textContent = 'No rejected submissions.';
+      $('caRejectionReasons').replaceChildren();
+      return;
+    }
+    const accepted = counts.recommended + counts.self;
+    const decided = accepted + rejections.fromOthers + rejections.adderUnknown;
+    const sofar = !answer.complete ? ' so far' : '';
+    $('caRejectionsNote').textContent = `${number(rejections.total)} rejected${state.rejections.truncated ? ' (the newest 1,000 read)' : ''}. ` +
+      `${(accepted / (decided || 1) * 100).toFixed(1)}% of submissions from other accounts were accepted${sofar}.` +
+      (rejections.fromInside ? ` ${number(rejections.fromInside)} rejected item${rejections.fromInside === 1 ? ' was' : 's were'} added by ${answer.owned ? 'you' : 'the owner'} or a collaborator.` : '') +
+      (rejections.adderUnknown ? ` ${number(rejections.adderUnknown)} ha${rejections.adderUnknown === 1 ? 's' : 've'} no submitter yet.` : '') +
+      ' Rejected items that were deleted aren’t counted.';
+    $('caRejectionReasons').replaceChildren(...rejections.reasons.map(([reason, count]) => {
+      const entry = element('li');
+      entry.dataset.reason = reason;
+      entry.append(element('span', 'ca-share-name', REJECTION_REASONS[reason]), element('strong', '', number(count)));
+      return entry;
+    }));
+  }
+
   // Other accounts as a small table: name, a bar split into their own artwork and others',
   // then each count beside its colour. Column headers stand in for a legend.
   function renderSubmitters(summary) {
     const { ranked } = summary;
     const shown = state.allSubmitters ? ranked : ranked.slice(0, TOP_CREATORS);
-    const max = Math.max(1, ...ranked.map(entry => entry.count));
+    const withRejected = showsRejections();
+    const columns = withRejected ? ['self', 'recommended', 'rejected'] : ['self', 'recommended'];
+    $('caSubmitters').classList.toggle('with-rejected', withRejected);
+    const max = Math.max(1, ...ranked.map(entry => entry.count + (withRejected ? entry.rejected : 0)));
     const top = ranked[0];
     const fromOthers = summary.counts.recommended + summary.counts.self;
     $('caSubmittersNote').textContent = top
@@ -501,15 +581,18 @@ export function mountCollectalytics() {
     head.setAttribute('aria-hidden', 'true');
     const headValues = element('span', 'ca-split-value');
     headValues.append(element('span', 'ca-split-part', 'Theirs'), element('span', 'ca-split-part', 'Others’'));
+    if (withRejected) headValues.append(element('span', 'ca-split-part', 'Rejected'));
     head.append(element('span', 'ca-bar-name', 'Account'), element('span', ''), headValues);
     const rows = shown.map(entry => {
       const row = element(entry.profileUrl ? 'a' : 'span', 'ca-bar-row ca-submitter-row');
       if (entry.profileUrl) { row.href = entry.profileUrl; row.target = '_blank'; row.rel = 'noopener'; }
-      row.title = `${entry.name}: ${number(entry.count)} added · ${number(entry.self)} their own artwork · ${number(entry.recommended)} someone else’s`;
+      const rate = entry.count + entry.rejected ? ` · ${(entry.count / (entry.count + entry.rejected) * 100).toFixed(0)}% accepted` : '';
+      row.title = `${entry.name}: ${number(entry.count)} added · ${number(entry.self)} their own artwork · ${number(entry.recommended)} someone else’s` +
+        (withRejected ? ` · ${number(entry.rejected)} rejected${rate}` : '');
       const track = element('span', 'ca-bar-track ca-split-track');
-      track.style.width = `${entry.count / max * 100}%`;
+      track.style.width = `${(entry.count + (withRejected ? entry.rejected : 0)) / max * 100}%`;
       const value = element('span', 'ca-bar-value ca-split-value');
-      for (const category of ['self', 'recommended']) {
+      for (const category of columns) {
         const count = entry[category];
         const part = element('span', 'ca-split-part');
         part.dataset.category = category;
@@ -1341,6 +1424,7 @@ export function mountCollectalytics() {
     state.analysis = null;
     state.review = null;
     state.adders = null;
+    state.rejections = null;
     state.categories = null;
     state.addersLoading = null;
     state.stale = false;

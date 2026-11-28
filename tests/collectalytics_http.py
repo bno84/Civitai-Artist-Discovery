@@ -42,6 +42,8 @@ class FakeClient:
     calls = []
     pages = {}
     review = {}
+    # Rejected submissions by collection: pages, or Civitai's refusal.
+    rejected = {}
     contributors = {OWNED: 31, FOLLOWED: 8}
     # Image id -> the collection rows Civitai reports for it; user id -> username.
     adders = {}
@@ -85,6 +87,13 @@ class FakeClient:
                     {"id": PRIVATE, "name": "Drafts", "userId": 7, "type": "Image",
                      "read": "Private"},
                     {"name": "No id"}]
+        if procedure == "collection.getAllCollectionItems" and payload["statuses"] == ["REJECTED"]:
+            assert payload["forReview"] is True and payload["browsingLevel"] == 31, payload
+            pages = FakeClient.rejected.get(payload["collectionId"],
+                                            server.CivitaiHTTPError(403, "You do not have permission to view review items"))
+            if isinstance(pages, Exception):
+                raise pages
+            return pages[int(payload.get("cursor") or 0)]
         if procedure == "collection.getAllCollectionItems" and payload["statuses"] == ["REVIEW"]:
             assert payload["forReview"] is True and payload["reviewSort"] == "Oldest", payload
             assert payload["browsingLevel"] == 31 and payload["limit"] == 100, payload
@@ -587,6 +596,55 @@ with patch.object(server, "COLLECTALYTICS", stats), \
             with patch.object(server, "connected_user_id", lambda: next(accounts)):
                 status, answer = call(f"/api/collectalytics/adders?id={OWNED}&refresh=1")
             assert status == 409 and (7, OWNED) not in stats.attributions, answer
+        # -- rejected submissions ---------------------------------------------------------
+        def rejected_row(item_id, creator_id, name, minute, reason):
+            row = image_row(item_id, creator_id, name, minute)
+            row["status"], row["rejectionReason"] = "REJECTED", reason
+            return row
+        # 41 by Friend (a pick), 42 by its own creator, 43 with no reason and nobody named.
+        FakeClient.rejected = {OWNED: [{"collectionItems": [rejected_row(41, 31, "Picked", 50, "Duplicate"),
+                                                            rejected_row(42, 32, "Selfie", 40, "OffTopic")],
+                                        "nextCursor": "1"},
+                                       {"collectionItems": [rejected_row(43, 33, "Removed", 30, None)], "nextCursor": None}]}
+        FakeClient.adders.update({41: [{"collectionId": OWNED, "addedById": 77}],
+                                  42: [{"collectionId": OWNED, "addedById": 32}], 43: []})
+        FakeClient.users[32] = "Selfie"
+        FakeClient.calls, FakeClient.batches = [], []
+        status, rejected = call(f"/api/collectalytics/rejections?id={OWNED}")
+        assert status == 200 and rejected["available"] is True and rejected["truncated"] is False, rejected
+        assert [(item["itemId"], item["rejectionReason"]) for item in rejected["items"]] == [
+            (41, "Duplicate"), (42, "OffTopic"), (43, None)], rejected
+        assert [payload.get("cursor") for name, payload in FakeClient.calls
+                if name == "collection.getAllCollectionItems"] == [None, "1"], FakeClient.calls
+        # Kept like a read; refresh reads again.
+        FakeClient.calls = []
+        assert call(f"/api/collectalytics/rejections?id={OWNED}")[0] == 200 and FakeClient.calls == []
+        # Their submitters are looked up with everything else, and counted apart.
+        with patch.object(collectalytics, "ATTRIBUTION_INTERVAL", 0):
+            status, adders = call(f"/api/collectalytics/adders?id={OWNED}&more=1")
+        assert status == 200 and (adders["rejectedImages"], adders["rejectedChecked"]) == (3, 3), adders
+        assert (adders["checked"], adders["images"]) == (6, 6) and adders["complete"], adders
+        looked = {row["collectionItemId"]: (row["adderId"], row["source"]) for row in adders["adders"]}
+        assert looked[9041] == (77, "other") and looked[9042] == (32, "other") and looked[9043] == (None, "unknown"), looked
+        # Civitai lists rejections only to the owner and managers: anyone else is told
+        # unavailable, once.
+        FakeClient.calls = []
+        status, refused = call(f"/api/collectalytics/rejections?id={FOLLOWED}")
+        assert status == 200 and refused["available"] is False and refused["items"] == [], refused
+        assert call(f"/api/collectalytics/rejections?id={FOLLOWED}")[0] == 200
+        assert sum(name == "collection.getAllCollectionItems" for name, _ in FakeClient.calls) == 1, FakeClient.calls
+        status, answer = call(f"/api/collectalytics/rejections?id={STRANGER}")
+        assert status == 404 and "own or follow" in answer["error"], answer
+        assert call("/api/collectalytics/rejections?id=x")[0] == 400
+        # Read only.
+        assert FakeClient.writes == []
+        # The read is capped like the others.
+        FakeClient.rejected[OWNED] = [{"collectionItems": [rejected_row(50 + n, 31, "Picked", n, None)],
+                                       "nextCursor": str(n + 1)} for n in range(3)]
+        with patch.object(collectalytics, "MAX_REJECTED_PAGES", 2):
+            status, capped = call(f"/api/collectalytics/rejections?id={OWNED}&refresh=1")
+        assert status == 200 and capped["truncated"] and len(capped["items"]) == 2, capped
+
         # A followed collection: Civitai names nobody unless following lets the account add.
         # Then it is reported unavailable once, and nothing more is asked until a refresh.
         with patch.object(collectalytics, "ATTRIBUTION_INTERVAL", 0):

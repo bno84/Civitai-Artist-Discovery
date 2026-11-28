@@ -1750,6 +1750,25 @@ class Handler(BaseHTTPRequestHandler):
             except NotReviewable as error: self.json_response({"error": str(error)}, 403)
             except Exception as error: self.internal_error("Collectalytics review queue", error)
             return
+        if parsed.path == "/api/collectalytics/rejections":
+            # Read only: rejected submissions and their reasons, for the owner and managers.
+            try: collection_id = int(query.get("id", [""])[0])
+            except ValueError:
+                self.json_response({"error": "Choose a collection by its ID"}, 400)
+                return
+            try:
+                user_id = connected_user_id()
+                answer = COLLECTALYTICS.rejections(user_id, collection_id,
+                                                   refresh=query.get("refresh", ["0"])[0] == "1")
+                if connected_user_id() != user_id:
+                    COLLECTALYTICS.forget(user_id, collection_id)
+                    self.json_response({"error": "The signed-in account changed. Open the collection again."}, 409)
+                    return
+                self.json_response(answer)
+            except PermissionError as error: self.json_response({"error": str(error)}, 401)
+            except NotListed as error: self.json_response({"error": str(error)}, 404)
+            except Exception as error: self.internal_error("Collectalytics rejections", error)
+            return
         if parsed.path == "/api/collectalytics/adders":
             # Read only: who added the accepted items of an owned collection, a step at a time.
             try: collection_id = int(query.get("id", [""])[0])

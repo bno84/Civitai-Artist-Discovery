@@ -215,6 +215,14 @@ a.ca-submitter-row { text-decoration: none; }
 .ca-split-track .ca-bar-fill { min-width: 3px; flex-basis: 0; border-radius: 0; }
 .ca-split-track .ca-bar-fill:last-child { border-radius: 0 4px 4px 0; }
 .ca-split-value { display: grid; grid-template-columns: repeat(2, 60px); }
+/* Rejected: hollow, in the danger ink, so it reads as "not in the collection" without a
+   fifth fill colour. */
+.ca-cat-rejected, .ca-split-track .ca-bar-fill.ca-cat-rejected { background: transparent; box-shadow: inset 0 0 0 1.5px var(--danger-text); }
+.with-rejected .ca-submitter-row { grid-template-columns: minmax(90px, 220px) minmax(60px, 1fr) 188px; }
+.with-rejected .ca-split-value { grid-template-columns: repeat(3, 60px); }
+.ca-rejections { display: grid; gap: 4px; margin-bottom: 10px; }
+.ca-rejections h4 { margin: 0; font-size: 14px; }
+.ca-reasons strong { font-variant-numeric: tabular-nums; }
 .ca-split-part { display: inline-flex; align-items: center; gap: 5px; }
 .ca-split-part .ca-swatch { width: 9px; height: 9px; border-radius: 2px; }
 
@@ -227,4 +235,6 @@ a.ca-submitter-row { text-decoration: none; }
 @media (max-width: 700px) {
   .ca-submitter-row { grid-template-columns: minmax(80px, 140px) minmax(40px, 1fr) 104px; }
   .ca-split-value { grid-template-columns: repeat(2, 52px); }
+  .with-rejected .ca-submitter-row { grid-template-columns: minmax(70px, 120px) minmax(30px, 1fr) 150px; }
+  .with-rejected .ca-split-value { grid-template-columns: repeat(3, 50px); }
 }

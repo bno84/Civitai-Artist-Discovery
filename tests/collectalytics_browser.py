@@ -100,6 +100,18 @@ PEOPLE = [{"id": 7, "name": "Owner", "profileUrl": "https://civitai.red/user/Own
 adder_state = {"checked": 0}
 
 
+# Rejected submissions in Music Focus: Friend's pick, Composer0's own, one the owner added,
+# and one Civitai names nobody for, without a reason.
+REJECTED = [{"collectionItemId": 9800 + n, "kind": "image", "mediaType": "video", "itemId": 7800 + n,
+             "addedAt": (NOW - timedelta(hours=10 + n)).isoformat().replace("+00:00", "Z"),
+             "creatorId": creator, "creator": f"Composer{creator - 100}", "rejectionReason": reason}
+            for n, (creator, reason) in enumerate([(150, "Duplicate"), (100, "OffTopic"), (151, "Quality"), (152, None)])]
+REJECTED_ADDERS = [{"collectionItemId": 9800, "adderId": 77, "source": "other"},
+                   {"collectionItemId": 9801, "adderId": 100, "source": "other"},
+                   {"collectionItemId": 9802, "adderId": 7, "source": "owner"},
+                   {"collectionItemId": 9803, "adderId": None, "source": "unknown"}]
+
+
 # A followed collection, owned by Curator (9): its owner, Friend's pick and a self-submission.
 # Switched to unavailable, Civitai names nobody to this account.
 FOLLOWED_ADDERS = [{"collectionItemId": ITEMS[0]["collectionItemId"], "adderId": 9, "source": "owner"},
@@ -122,9 +134,10 @@ def adders_answer(query):
         adder_state["checked"] = min(len(ITEMS), adder_state["checked"] + 10)
     count = adder_state["checked"]
     return {"collectionId": FOCUS, "write": "Review", "owned": True, "ownerName": "Owner", "available": True,
+            "rejectedImages": len(REJECTED), "rejectedChecked": len(REJECTED),
             "ownerId": 7, "collaborators": 1,
             "items": len(ITEMS), "images": len(ITEMS), "checked": count,
-            "complete": count >= len(ITEMS), "chunk": 10, "round": 20, "adders": ADDERS[:count],
+            "complete": count >= len(ITEMS), "chunk": 10, "round": 20, "adders": ADDERS[:count] + REJECTED_ADDERS,
             "people": PEOPLE, "error": None, "fetchedAt": NOW.isoformat()}
 
 
@@ -132,7 +145,7 @@ server = ThreadingHTTPServer(("127.0.0.1", 0), partial(StaticHandler, directory=
 threading.Thread(target=server.serve_forever, daemon=True).start()
 base_url = f"http://127.0.0.1:{server.server_port}"
 requests = {"collections": [], "collection": [], "image": [], "review": [], "preview": [], "accept": [],
-            "adders": []}
+            "adders": [], "rejections": []}
 
 
 def routes(route):
@@ -153,6 +166,11 @@ def routes(route):
     elif parsed.path == "/api/collectalytics/review":
         requests["review"].append(query)
         data = REVIEW
+    elif parsed.path == "/api/collectalytics/rejections":
+        requests["rejections"].append(query)
+        listed = query["id"] == [str(FOCUS)]
+        data = {"collectionId": int(query["id"][0]), "available": listed, "items": REJECTED if listed else [],
+                "pages": 1 if listed else 0, "truncated": False, "fetchedAt": NOW.isoformat()}
     elif parsed.path == "/api/collectalytics/adders":
         requests["adders"].append(query)
         data = adders_answer(query)
@@ -394,22 +412,37 @@ try:
         assert all(share_colour == fill for share_colour, fill in colours) and len({fill for _, fill in colours}) == 4, colours
         # Other accounts as a table: Account, a split bar, then Theirs and Others' with swatches.
         others = [row for row in ADDERS if row["source"] == "other"]
-        assert texts(page, "#caSubmitters .ca-submitter-head .ca-split-part") == ["Theirs", "Others’"]
+        assert texts(page, "#caSubmitters .ca-submitter-head .ca-split-part") == ["Theirs", "Others’", "Rejected"]
         assert page.locator("#caSubmitters .ca-submitter-head .ca-bar-name").text_content() == "Account"
         rows = page.eval_on_selector_all("#caSubmitters a.ca-submitter-row", """rows => rows.map(row => [
             row.querySelector('.ca-bar-name').textContent,
             [...row.querySelectorAll('.ca-split-track .ca-bar-fill')].map(fill => [...fill.classList].find(name => name.startsWith('ca-cat-')).slice(7)),
             [...row.querySelectorAll('.ca-split-part')].map(part => [part.dataset.category, part.textContent])])""")
-        assert rows[0] == ["Friend", ["recommended"], [["self", ""], ["recommended", "6"]]], rows[0]
+        assert rows[0] == ["Friend", ["recommended", "rejected"], [["self", ""], ["recommended", "6"], ["rejected", "1"]]], rows[0]
         names_by_id = {person["id"]: person["name"] for person in PEOPLE}
         own_by_name = {}
         for row in others:
             if row["adderId"] != 77:
                 own_by_name[names_by_id[row["adderId"]]] = own_by_name.get(names_by_id[row["adderId"]], 0) + 1
+        # Composer0 also had one of their own rejected.
         assert {name: (fills, parts) for name, fills, parts in rows[1:]} == {
-            name: (["self"], [["self", str(count)], ["recommended", ""]]) for name, count in own_by_name.items()}, rows
+            name: (["self", "rejected"] if name == "Composer0" else ["self"],
+                   [["self", str(count)], ["recommended", ""], ["rejected", "1" if name == "Composer0" else ""]])
+            for name, count in own_by_name.items()}, rows
+        # Rejected submissions: how many, how many from other accounts were accepted, what
+        # the owner's own and the unnamed ones are, and the reasons. Nothing is left out.
+        assert requests["rejections"][0] == {"id": [str(FOCUS)]}, requests["rejections"]
+        note = page.locator("#caRejectionsNote").text_content()
+        others_accepted = len(others)
+        assert note == (f"4 rejected. {others_accepted / (others_accepted + 3) * 100:.1f}% of submissions from other accounts were accepted. "
+                        "1 rejected item was added by you or a collaborator. 1 has no submitter yet. "
+                        "Rejected items that were deleted aren’t counted."), note
+        reasons = page.eval_on_selector_all("#caRejectionReasons li", "items => items.map(item => [item.dataset.reason, item.textContent])")
+        assert reasons == [["Duplicate", "Duplicate1"], ["none", "No reason given1"], ["OffTopic", "Off topic1"], ["Quality", "Quality1"]], reasons
+        assert page.locator("#caRejections").is_visible()
         assert page.locator("#caSubmitters a.ca-submitter-row").first.get_attribute("href") == "https://civitai.red/user/Friend"
-        assert page.locator("#caSubmitters .ca-split-part .ca-swatch").count() == len(rows)
+        # One swatch per count shown: each account's accepted part, plus Friend's and Composer0's rejection.
+        assert page.locator("#caSubmitters .ca-split-part .ca-swatch").count() == len(rows) + 2
         # Text stays in the text colour on the panel; only the swatches and bars carry the split.
         assert page.evaluate("() => [...document.querySelectorAll('#caSubmitters .ca-split-part')].every(part => getComputedStyle(part).backgroundColor === 'rgba(0, 0, 0, 0)')")
         page.locator("#caAddersPanel").screenshot(path=str(test_safety.REPORTS / "collectalytics-adders.png"))
@@ -556,6 +589,9 @@ try:
         page.wait_for_function("() => document.querySelector('#caDaysLegend li')?.textContent === 'Added by Curator'")
         # One item each, so by name.
         assert texts(page, "#caSubmitters a.ca-submitter-row .ca-bar-name") == sorted(["Friend", ITEMS[2]["creator"]]), texts(page, "#caSubmitters .ca-bar-name")
+        # Civitai lists rejections only to the owner and managers: none here, and no column.
+        assert page.locator("#caRejections").is_hidden()
+        assert texts(page, "#caSubmitters .ca-submitter-head .ca-split-part") == ["Theirs", "Others’"]
         # Where Civitai tells this account nothing, the panel says so and the chart stays blue.
         followed_state["available"] = False
         page.locator("#caRefresh").click()
