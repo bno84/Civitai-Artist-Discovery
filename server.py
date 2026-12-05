@@ -45,6 +45,7 @@ from discovery.paths import application_root, data_root
 from discovery.settings import AppSettings
 from discovery.site import SITE_ORIGIN, profile_url
 from discovery.diagnostics import append_log, log_browser_events, community_failure
+from discovery.reactionstatus import ReactionStatus, read_images
 from discovery.social import (CivitaiHTTPError, SocialClient, auth_status,
                               following_ids, reaction_names)
 from discovery.taste import (EMERGING_FOLLOWERS, GALLERY_HEART_MIN, TasteStore,
@@ -83,6 +84,8 @@ SESSION_BACKGROUND_PAUSED = False
 # than racing it for the same API budget.
 TIME_MACHINE = TimeMachine(DATA_ROOT / "discovery", HISTORY, TASTE)
 # In-memory video queues; they share the same paced request lane.
+# The account's own reactions per image, read gently; see the module for why.
+REACTION_STATUS = ReactionStatus()
 MUSIC_SCOUT = MusicScout(HISTORY, social=lambda: music_scout_client(),
                          root=DATA_ROOT / "discovery")
 # Collection statistics, read on request and kept in memory for a few minutes.
@@ -2013,9 +2016,15 @@ class Handler(BaseHTTPRequestHandler):
                 if any(not self.collected_image(image_id) and not MUSIC_SCOUT.served_entry(image_id)
                        for image_id in image_ids):
                     raise ValueError("Image is not in this history archive")
-                values = SocialClient().batch_query_optional("image.get", [{"id": image_id} for image_id in image_ids])
-                self.json_response({"images": {str(image_id): {"reactions": sorted(reaction_names(value)), "stats": live_reaction_stats(value)}
-                    for image_id, value in zip(image_ids, values) if value is not None}})
+                # Images not read this time are listed as pending, to be asked for again;
+                # retryAfter says Civitai asked for a pause and how long is left.
+                read = REACTION_STATUS.read(SocialClient(), image_ids)
+                answer = {"images": {str(image_id): {"reactions": sorted(reaction_names(value)), "stats": live_reaction_stats(value)}
+                    for image_id, value in read["found"].items() if value is not None},
+                    "pending": [str(image_id) for image_id in read["pending"]]}
+                if "retryAfter" in read:
+                    answer["retryAfter"] = read["retryAfter"]
+                self.json_response(answer)
             except ValueError as error:
                 self.json_response({"error": str(error)}, 400)
             except Exception as error:
@@ -2776,11 +2785,10 @@ class Handler(BaseHTTPRequestHandler):
         if item is None and not in_history and scouted is None and self.community_artwork(image_id) is None:
             raise ValueError("Image is not in this discovery feed")
         client = SocialClient()
-        try:
-            payload = client.query("image.get", {"id": image_id})
-        except CivitaiHTTPError as error:
-            if error.status != 404:
-                raise
+        # reaction.toggle flips, so the current state must be right: image.get now answers
+        # no reactions at all, which turned "add" into removing one already there.
+        payload = read_images(client, [image_id]).get(image_id)
+        if payload is None:
             self.json_response({"error": "This image is unavailable to your Civitai account. No reaction was changed.",
                                 "code": "ARTWORK_UNAVAILABLE"}, 404)
             return
@@ -2790,6 +2798,11 @@ class Handler(BaseHTTPRequestHandler):
         # older number.
         live = live_reaction_stats(payload)
         changed = (reaction in current) != desired
+        # The status reads may reuse this answer, unless the toggle below changes it.
+        if changed:
+            REACTION_STATUS.forget(image_id)
+        else:
+            REACTION_STATUS.remember(image_id, payload)
         if changed:
             client.mutate("reaction.toggle", {"entityId": image_id, "entityType": "image", "reaction": reaction})
             current.discard(reaction) if not desired else current.add(reaction)

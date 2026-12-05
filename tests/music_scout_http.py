@@ -54,6 +54,9 @@ class FakeClient:
     museum_pending = set()
 
     def query(self, procedure, payload):
+        if procedure == "image.getInfinite" and "ids" in payload:
+            # The reaction state: the reader's own reactions per listed image.
+            return {"items": [self._image(value) for value in payload["ids"]], "nextCursor": None}
         if procedure == "image.getInfinite":
             ids = {FOCUS: [803], MUSEUM: [801]}[payload["collectionId"]]
             items = [{"id": value, "user": {"username": "Alpha"}, "collectionItemStatus": "ACCEPTED"}
@@ -63,7 +66,9 @@ class FakeClient:
                           for value in FakeClient.museum_pending]
             return {"items": items, "nextCursor": None}
         if procedure == "image.get":
-            return self._image(payload["id"])
+            # Civitai stopped listing the reader's reactions here; reading them from this
+            # would turn adding a reaction into removing one already there.
+            return {**self._image(payload["id"]), "reactions": []}
         raise AssertionError(procedure)
 
     def _image(self, image_id):
@@ -184,6 +189,15 @@ with patch.object(server, "MUSIC_SCOUT", scout), \
         assert status == 200 and reacted["changed"] and reacted["reactions"] == ["Heart"], reacted
         assert reacted["stats"]["heartCount"] == 2 and reacted["stats"]["reactionCount"] == 4, reacted
         assert scout.served_entry(801)["stats"]["heartCount"] == 2, "a revisit must show the new count"
+        # Adding a reaction already there changes nothing on Civitai: reaction.toggle flips,
+        # so a wrong "not reacted yet" would remove it instead.
+        toggles = [entry for entry in FakeClient.calls if entry[0] == "react"]
+        status, again = call("POST", "/api/reaction", {"imageId": 801, "reaction": "Heart", "active": True})
+        assert status == 200 and not again["changed"] and again["reactions"] == ["Heart"], again
+        assert [entry for entry in FakeClient.calls if entry[0] == "react"] == toggles
+        assert FakeClient.reactions[801] == {"Heart"}, FakeClient.reactions
+        status, reactions = call("GET", "/api/reaction-status?imageId=801")
+        assert reactions["images"]["801"]["reactions"] == ["Heart"], reactions
         assert call("POST", "/api/reaction", {"imageId": 999, "reaction": "Heart", "active": True})[0] == 400
 
         # -- collection markers and ownership -------------------------------------------
