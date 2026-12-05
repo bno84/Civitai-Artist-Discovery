@@ -1,12 +1,27 @@
 """Identity-only login/exchange and cloud transport credential boundaries."""
 import test_safety
 import copy,time,unittest
+from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
 from discovery import oauth,cloud_identity
 from discovery.community import SupabaseCommunityBackend,CommunityError
 
 SESSION='sdc_'+'s'*43
 class IdentitySessionTests(unittest.TestCase):
+    def test_authorize_requests_offline_access_with_existing_permissions(self):
+        with patch.object(oauth, 'client_id', return_value='client'), \
+                patch.object(oauth.http.server, 'ThreadingHTTPServer') as server, \
+                patch.object(oauth.threading, 'Thread'), \
+                patch.object(oauth, '_post', return_value={'access_token': 'test-access'}):
+            def authorize(url, **kwargs):
+                params = parse_qs(urlsplit(url).query)
+                self.assertEqual(params['scope'], ['917539 offline_access'])
+                server.return_value.result = {'state': params['state'][0], 'code': 'test-code'}
+
+            with patch.object(oauth.webbrowser, 'open', side_effect=authorize):
+                tokens = oauth._authorize_tokens(917539)
+        self.assertEqual(tokens['access_token'], 'test-access')
+
     def primary(self):
         return {'access_token':'civitai_write_canary','refresh_token':'civitai_refresh_canary','scope':917539,
             'client_id':'client','expires_at':2**31,'identity':{'id':7,'username':'Owner'}}

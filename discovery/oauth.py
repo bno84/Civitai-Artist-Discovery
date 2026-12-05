@@ -321,7 +321,8 @@ def _authorize_tokens(requested_scope: int, timeout: int = 300, *, nonce: str | 
     if not active:
         raise OAuthSetupError("No Civitai application is set up yet. Register one on Civitai "
                               "and enter its client ID before connecting.")
-    params = {"response_type": "code", "client_id": active, "redirect_uri": REDIRECT_URI, "scope": str(requested_scope),
+    params = {"response_type": "code", "client_id": active, "redirect_uri": REDIRECT_URI,
+        "scope": f"{requested_scope} offline_access",
         "state": state, "code_challenge": challenge, "code_challenge_method": "S256"}
     if nonce is not None:
         if not isinstance(nonce,str) or len(nonce)!=43:
