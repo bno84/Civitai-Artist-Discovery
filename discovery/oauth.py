@@ -560,6 +560,16 @@ def get_community_access_token() -> str:
 _REFRESH_LOCK = threading.Lock()
 
 
+def _refresh_token(tokens: dict) -> str:
+    value = tokens.get("refresh_token")
+    return value if isinstance(value, str) and value.strip() else ""
+
+
+def _needs_reauthentication(tokens: dict) -> bool:
+    return bool(tokens.get("reauth_required")) or (
+        not _refresh_token(tokens) and int(tokens.get("expires_at", 0)) <= int(time.time()))
+
+
 def _refreshed_tokens(active: str, rejected_token: str | None = None) -> dict:
     with _REFRESH_LOCK:
         # No further provider rotation until a prior successful one is durable.
@@ -572,15 +582,23 @@ def _refreshed_tokens(active: str, rejected_token: str | None = None) -> dict:
         # Re-read inside the lock: whoever held it before this thread may already have
         # saved a fresh token, and redeeming the old one again would fail.
         tokens = _load()
-        if tokens.get('reauth_required'):raise OAuthReauthenticationRequired('Please sign in to Civitai again.')
+        if _needs_reauthentication(tokens):
+            raise OAuthReauthenticationRequired('Please sign in to Civitai again.')
         if tokens.get("client_id") != active:
             raise RuntimeError("Stored authorization belongs to a different Civitai application")
         if rejected_token is not None and tokens.get("access_token") != rejected_token:
             return tokens
         if rejected_token is None and int(tokens.get("expires_at", 0)) > int(time.time()) + 120:
             return tokens
+        refresh_token = _refresh_token(tokens)
         try:
-            refreshed = _post("token", {"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"], "client_id": active})
+            if not refresh_token:
+                # A grant without a refresh token can still be used until it expires
+                # or Civitai rejects it.
+                if rejected_token is None:
+                    return tokens
+                raise OAuthReauthenticationRequired('Please sign in to Civitai again.')
+            refreshed = _post("token", {"grant_type": "refresh_token", "refresh_token": refresh_token, "client_id": active})
         except OAuthReauthenticationRequired:
             _save({**tokens,'reauth_required':True})
             raise
@@ -613,7 +631,10 @@ def refresh_access_token(rejected_token: str) -> str:
 
 
 def status() -> dict:
-    tokens = _load()
+    return _status(_load())
+
+
+def _status(tokens: dict) -> dict:
     # A stored authorization belongs to one application. If that application is no longer
     # the configured one, the token cannot be used for anything, so reporting a connection
     # would be a lie that only surfaces as failures later.
@@ -626,13 +647,13 @@ def status() -> dict:
     # single source of truth. A grant that came back without write access still means
     # no writes, which keeps the app from attempting one it is not allowed to make.
     scope_value = int(scope)
-    usable = not tokens.get('reauth_required',False)
+    usable = not _needs_reauthentication(tokens)
     granted = usable and (scope_value & SOCIAL_WRITE) == SOCIAL_WRITE
     user_write = usable and (scope_value & USER_WRITE) == USER_WRITE
     collections_read = usable and (scope_value & COLLECTIONS_READ) == COLLECTIONS_READ
     collections_write = usable and (scope_value & COLLECTIONS_WRITE) == COLLECTIONS_WRITE
     with _FILE_LOCK:persistence_pending=bool(_pending_for_profile())
-    return {"connected": not tokens.get('reauth_required',False), **(tokens.get("identity") or {}), "scope": scope,
+    return {"connected": usable, **(tokens.get("identity") or {}), "scope": scope,
             "credentialPersistencePending":persistence_pending,
             "scopeGrantsWrite": granted, "socialWrite": granted,
             "userWrite": user_write,
@@ -647,16 +668,15 @@ def session_status() -> dict:
     """Render protected cached identity immediately; refresh expired grants off-thread."""
     try:
         tokens=_load()
-        if tokens.get('client_id')!=client_id():raise RuntimeError('Application changed')
-        value=status()
+        value=_status(tokens)
     except Exception:
         return {'connected':False,'cachedSession':False,'needsReauthentication':True,'sessionState':'missing',
                 'socialWrite':False,'userWrite':False,'collectionsRead':False,'collectionsWrite':False}
     expired=int(tokens.get('expires_at',0))<=int(time.time())
     near_expiry=int(tokens.get('expires_at',0))<=int(time.time())+120
-    revoked=bool(tokens.get('reauth_required'))
+    revoked=not value['connected']
     with _SESSION_LOCK:
-        if near_expiry and not revoked and not _SESSION_STATE['running'] and time.time()-_SESSION_STATE['attemptedAt']>=60:
+        if near_expiry and not revoked and _refresh_token(tokens) and not _SESSION_STATE['running'] and time.time()-_SESSION_STATE['attemptedAt']>=60:
             _SESSION_STATE.update(running=True,attemptedAt=time.time(),error=None)
             def renew():
                 error=None

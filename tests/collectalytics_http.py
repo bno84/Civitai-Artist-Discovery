@@ -19,10 +19,11 @@ import http.client
 import json
 import re
 import threading
+import time
 from unittest.mock import patch
 
 import server
-from discovery import collectalytics
+from discovery import collectalytics, oauth, social
 from discovery.collectalytics import (DEFAULT_COMMENT, Collectalytics, collection_url,
                                       comment_html, default_comment, followers_from, item_entry)
 
@@ -749,6 +750,39 @@ with patch.object(server, "COLLECTALYTICS", stats), \
         with patch.object(FakeClient, "query", refused):
             status, answer = call(f"/api/collectalytics/collections?refresh=1")
             assert status == 401 and "Sign out and back in" in answer["error"], answer
+
+        # Exercise the shared OAuth path with a stored access-only grant.
+        tokens = {"client_id": "test-client", "access_token": "test-access",
+                  "scope": oauth.SOCIAL_WRITE | oauth.COLLECTIONS_READ,
+                  "identity": {"id": 7, "username": "test-account"}}
+        with patch.object(server, "auth_status", social.auth_status), \
+                patch.object(server, "SocialClient", social.SocialClient), \
+                patch.object(server.Handler, "collected_image", return_value=True), \
+                patch.object(oauth, "client_id", return_value="test-client"), \
+                patch.object(oauth, "_load", side_effect=lambda: dict(tokens)), \
+                patch.object(oauth, "_save", side_effect=tokens.update), \
+                patch.object(oauth, "_post", side_effect=AssertionError("Cannot refresh this grant")), \
+                patch.object(social.SocialClient, "_send",
+                             side_effect=social.CivitaiHTTPError(401, "Rejected")) as send:
+            for path in ("/api/collectalytics/collections?refresh=1", "/api/reaction-status?imageId=1"):
+                tokens.pop("reauth_required", None)
+                tokens["expires_at"] = int(time.time()) + 60
+                assert oauth.get_access_token() == "test-access"
+                code, answer = call(path)
+                assert code == 401 and "sign in" in answer["error"].lower(), answer
+                assert tokens["reauth_required"] is True
+                assert not social.auth_status()["socialWrite"]
+
+                tokens.pop("reauth_required")
+                tokens["expires_at"] = 0
+                code, answer = call(path)
+                assert code == 401, answer
+                code, session = call("/api/auth-status")
+                assert code == 200 and session["sessionState"] == "reauthentication_required", session
+                assert session["needsReauthentication"] and session["cachedSession"], session
+                assert session["id"] == 7 and not session["connected"], session
+                assert not session["collectionsRead"] and not session["socialWrite"], session
+            assert send.call_count == 2  # One upstream request per rejected grant, none when expired.
     finally:
         httpd.shutdown()
 print("collectalytics_http passed")

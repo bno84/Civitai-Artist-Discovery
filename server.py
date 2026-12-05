@@ -38,7 +38,7 @@ from discovery.collectalytics import (Collectalytics, CommentedNotAccepted, NotL
                                       with_visible_thumbs)
 from discovery.history import HistoryArchive, RetryBudgetExhausted, parse_day, previous_local_day
 from discovery.selection import GallerySelection, media_type
-from discovery.oauth import (CALLBACK_PORT, OAuthSetupError, client_info,
+from discovery.oauth import (CALLBACK_PORT, OAuthReauthenticationRequired, OAuthSetupError, client_info,
                              disconnect as oauth_disconnect, login as oauth_login,
                              set_client_id)
 from discovery.paths import application_root, data_root
@@ -1321,6 +1321,9 @@ class Handler(BaseHTTPRequestHandler):
         return is_own_address(hostname)
 
     def internal_error(self, context: str, error: BaseException) -> None:
+        if isinstance(error, OAuthReauthenticationRequired):
+            self.json_response({"error": str(error)}, 401)
+            return
         log_internal_error(context, error)
         if isinstance(error, CivitaiHTTPError) and error.status in (401, 403):
             self.json_response({"error": "Civitai refused access. Sign out and back in to renew your connection, then try again."}, error.status)
@@ -2239,7 +2242,7 @@ class Handler(BaseHTTPRequestHandler):
             try:authorize_test(self.headers,DATA_ROOT)
             except PermissionError:raise CommunityError('AUTH_REQUIRED',401) from None
             return
-        from discovery.oauth import get_access_token,status,OAuthReauthenticationRequired,OAuthTemporarilyUnavailable
+        from discovery.oauth import get_access_token,status,OAuthTemporarilyUnavailable
         try:
             get_access_token()
             identity=status()

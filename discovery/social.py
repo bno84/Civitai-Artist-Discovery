@@ -368,7 +368,7 @@ def auth_status() -> dict:
         scope = 0
     # Follows and reactions are part of signing in, so Civitai's grant is the only
     # gate. If it withheld write access, the app must not attempt one.
-    granted = (scope & SOCIAL_WRITE) == SOCIAL_WRITE
+    granted = value["connected"] and (scope & SOCIAL_WRITE) == SOCIAL_WRITE
     return {**value, "scopeGrantsWrite": granted, "socialWrite": granted}
 
 
