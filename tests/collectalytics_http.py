@@ -156,7 +156,48 @@ for metadata in ({}, {"duration": 0}, {"duration": "x"}, {"duration": 90000}, No
     assert item_entry(row)["duration"] is None, metadata
 # A full URL instead of a CDN key gives no still rather than a broken one.
 assert item_entry(image_row(3, 11, "Alpha", 5, key="https://elsewhere/x.jpeg"))["thumbUrl"] is None
-model = item_entry({"id": 1, "type": "model", "createdAt": None,
+# The CDN serves an audio key as the whole track, so audio gets no still, and its title
+# replaces the uploaded file name.
+track = image_row(5, 11, "Alpha", 5, kind="audio")
+track["data"].update(name="WPDRDNZR.mp3", metadata={"title": "Heartbeat", "duration": 190.0})
+track = item_entry(track)
+assert track["mediaType"] == "audio" and track["thumbUrl"] is None, track
+assert track["name"] == "Heartbeat" and track["url"] == "https://civitai.red/images/5", track
+untitled = image_row(6, 11, "Alpha", 5, kind="audio")
+assert item_entry(untitled)["name"] == "Alpha.mp4", "without a title the file name stays"
+
+
+class CoverClient:
+    def __init__(self, answer):
+        self.answer, self.calls = answer, []
+
+    def query(self, procedure, payload):
+        self.calls.append((procedure, payload))
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+# A song's cover is its own image, read in one batch for every song and rated apart.
+songs = [item_entry(image_row(n, 11, "Alpha", 5, kind="audio")) for n in (7, 8)]
+plain = item_entry(image_row(9, 11, "Alpha", 5, kind="image"))
+covers = CoverClient([{"songId": 7, "id": 70, "url": "cover-7", "nsfwLevel": 2},
+                      {"songId": 99, "url": "cover-99", "nsfwLevel": 1}, "junk"])
+collectalytics.add_song_covers(covers, [*songs, plain], 450)
+assert covers.calls == [("image.getSongCovers", {"ids": [7, 8]})], covers.calls
+assert songs[0]["thumbUrl"].endswith("/cover-7/width=450/cover-7.jpeg"), songs[0]
+assert songs[0]["coverLevel"] == 2 and songs[1]["thumbUrl"] is None, songs
+assert "coverLevel" not in songs[1] and "cover" not in plain["thumbUrl"], plain
+assert collectalytics.thumb_allowed(songs[0], [1, 2], set(), set())
+assert not collectalytics.thumb_allowed(songs[0], [1], set(), set()), "the cover is rated apart"
+# The music section is in testing; a refused read leaves the placeholders.
+songs = [item_entry(image_row(7, 11, "Alpha", 5, kind="audio"))]
+collectalytics.add_song_covers(CoverClient(RuntimeError("No such procedure")), songs)
+assert songs[0]["thumbUrl"] is None, songs
+idle = CoverClient(None)
+collectalytics.add_song_covers(idle, [plain])
+assert idle.calls == [], "no songs, no read"
+model =item_entry({"id": 1, "type": "model", "createdAt": None,
                     "data": {"id": 77, "name": "Lora", "user": {"id": 3, "username": "Maker"}}})
 assert model["url"] == "https://civitai.red/models/77" and model["thumbUrl"] is None, model
 assert model["mediaType"] == "model" and model["addedAt"] is None, model

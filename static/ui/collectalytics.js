@@ -111,7 +111,7 @@ export function videoLength(items) {
 export function itemNoun(items) {
   const kinds = new Set(items.map(item => item.kind === 'image' ? item.mediaType : item.kind));
   const plural = items.length !== 1;
-  const word = kinds.size !== 1 ? 'item' : ({ video: 'video', image: 'image', model: 'model', post: 'post', article: 'article' })[[...kinds][0]] || 'item';
+  const word = kinds.size !== 1 ? 'item' : ({ video: 'video', image: 'image', audio: 'track', model: 'model', post: 'post', article: 'article' })[[...kinds][0]] || 'item';
   return plural ? `${word}s` : word;
 }
 
@@ -779,7 +779,7 @@ export function mountCollectalytics() {
     const { item } = target;
     const template = $('caComment').value;
     const commenting = !!template.trim();
-    const what = item.mediaType === 'video' ? 'video' : item.kind === 'image' ? 'image' : item.kind;
+    const what = item.mediaType === 'video' ? 'video' : item.mediaType === 'audio' ? 'track' : item.kind === 'image' ? 'image' : item.kind;
     const thanked = /\{submitter\}/.test(template);
     $('caAcceptTitle').textContent = !commenting ? 'Accept without a comment?'
       : thanked ? 'Accept with thanks?' : 'Accept with a comment?';
@@ -1280,10 +1280,13 @@ export function mountCollectalytics() {
     } else {
       link.classList.add('missing');
       // An item still waiting for review may not be rated yet, and an unrated item shows no still.
-      link.append(element('span', 'ca-thumb-note', item.thumbHidden ? (item.nsfwLevel ? 'Hidden by your filters' : 'Not rated yet') : item.kind));
+      // A song without a cover, or whose cover could not be read, gets a note instead.
+      const kind = item.mediaType === 'audio' ? '♪ Audio' : item.kind;
+      link.append(element('span', 'ca-thumb-note', item.thumbHidden ? (item.nsfwLevel ? 'Hidden by your filters' : 'Not rated yet') : kind));
     }
     // Images open in the app's own detail dialog; Civitai stays a middle-click away.
-    if (!external && item.kind === 'image' && item.thumbUrl && item.itemId) {
+    // A song's still is its cover, so the song opens on Civitai, where it plays.
+    if (!external && item.kind === 'image' && item.mediaType !== 'audio' && item.thumbUrl && item.itemId) {
       link.addEventListener('click', event => {
         if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || !window.CivitaiShowDetails) return;
         event.preventDefault();
@@ -1295,6 +1298,7 @@ export function mountCollectalytics() {
       });
     }
     if (item.mediaType === 'video') link.append(element('span', 'ca-thumb-badge', '▶'));
+    if (item.mediaType === 'audio' && item.thumbUrl) link.append(element('span', 'ca-thumb-badge', '♪'));
     if (captioned && item.added) link.append(element('span', 'ca-thumb-caption', formatDay(item.added, item.added.getFullYear() !== new Date().getFullYear())));
     return link;
   }

@@ -112,6 +112,8 @@ STANDARD_COMMENTS = {
 # Thumbnails are still limited to the reader's levels.
 ALL_LEVELS = 31
 THUMB_WIDTH = 320
+# Civitai reads at most this many song covers at once.
+SONG_COVER_BATCH = 100
 CDN_ROOT = "https://image.civitai.com/xG1nkqKTMzGDvpLrqFT7WA"
 ITEM_PATHS = {"image": "images", "post": "posts", "model": "models", "article": "articles"}
 
@@ -214,8 +216,12 @@ def choice_entry(row: object, user_id: int | None) -> dict | None:
 
 
 def thumb_url(key: str, media_type: str, width: int = THUMB_WIDTH) -> str | None:
-    """A small still from the item's CDN key; a full URL or an empty key gives none."""
-    if not key or "/" in key:
+    """A small still from the item's CDN key; a full URL or an empty key gives none.
+
+    Only images and videos have one. The CDN answers any other key, such as an audio
+    track's, with the whole file, which no browser can show as a still.
+    """
+    if not key or "/" in key or media_type not in ("image", "video"):
         return None
     quoted = urllib.parse.quote(key)
     if media_type == "video":
@@ -244,13 +250,16 @@ def item_entry(row: object, width: int = THUMB_WIDTH) -> dict | None:
     item_id = _int(data.get("id"))
     creator = _text(user.get("username"))
     media = _text(data.get("type")) if kind == "image" else kind
+    metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+    # An audio track's name is its upload's file name; the title is what Civitai shows.
+    title = _text(metadata.get("title")) if media == "audio" else ""
     entry = {
         "collectionItemId": int(row["id"]), "kind": kind, "mediaType": media or kind,
         "itemId": item_id, "addedAt": row.get("createdAt") or None,
         "createdAt": data.get("publishedAt") or data.get("createdAt") or None,
         "creatorId": _int(user.get("id")), "creator": creator or None,
         "profileUrl": profile_url(creator) if creator else None,
-        "name": _text(data.get("name") or data.get("title")) or None,
+        "name": title or _text(data.get("name") or data.get("title")) or None,
         "nsfwLevel": _int(data.get("nsfwLevel")) or 0,
         "url": f"{SITE_ORIGIN}/{ITEM_PATHS[kind]}/{item_id}" if kind in ITEM_PATHS and item_id
         else None,
@@ -281,9 +290,38 @@ def with_visible_thumbs(report: dict, levels, hidden_creators: set, hidden_image
 
 def thumb_allowed(item: dict, levels, hidden_creators: set, hidden_images: set) -> bool:
     mask = sum(int(level) for level in levels)
-    return bool(item["nsfwLevel"] & mask) and not item["nsfwLevel"] & ~mask and \
+
+    def fits(level: int) -> bool:
+        return bool(level & mask) and not level & ~mask
+
+    # A song's cover is an image of its own, rated apart from the song; both must fit.
+    cover = item.get("coverLevel")
+    return fits(item["nsfwLevel"]) and (cover is None or fits(cover)) and \
         (item["creator"] or "").casefold() not in hidden_creators and \
         item["itemId"] not in hidden_images
+
+
+def add_song_covers(client, items: list[dict], width: int = THUMB_WIDTH) -> None:
+    """Give audio items their cover image as the still, in place.
+
+    Civitai keeps a song's cover as a separate image, read through ``getSongCovers``.
+    The music section is still in testing, so a failed read leaves the placeholders.
+    """
+    songs = [item for item in items if item["mediaType"] == "audio" and item["itemId"]
+             and not item["thumbUrl"]]
+    by_id = {item["itemId"]: item for item in songs}
+    ids = list(by_id)
+    for start in range(0, len(ids), SONG_COVER_BATCH):
+        try:
+            rows = client.query("image.getSongCovers", {"ids": ids[start:start + SONG_COVER_BATCH]})
+        except (CivitaiHTTPError, RuntimeError, OSError, ValueError):
+            return
+        for row in rows if isinstance(rows, list) else []:
+            item = by_id.get(_int(row.get("songId"))) if isinstance(row, dict) else None
+            url = thumb_url(_text(row.get("url")), "image", width) if item else None
+            if url:
+                item["thumbUrl"] = url
+                item["coverLevel"] = _int(row.get("nsfwLevel")) or 0
 
 
 def image_detail(raw: dict) -> dict:
@@ -507,7 +545,8 @@ class Collectalytics:
                     {key: item.get(key) for key in (
                         "collectionItemId", "kind", "mediaType", "itemId", "addedAt",
                         "creatorId", "creator", "profileUrl", "name", "nsfwLevel", "url",
-                        "thumbUrl", "duration", "rejectionReason")} for item in items],
+                        "thumbUrl", "coverLevel", "duration", "rejectionReason")}
+                        for item in items],
                     "pages": pages, "truncated": truncated}
             except CivitaiHTTPError as error:
                 if error.status != 403:
@@ -827,9 +866,13 @@ class Collectalytics:
             # empty page can still have more behind it. Only a missing or repeated cursor
             # ends the read; the page cap bounds the rest.
             if cursor is None or str(cursor) in seen:
-                return list(items.values()), page, False
+                found = list(items.values())
+                add_song_covers(client, found, width)
+                return found, page, False
             seen.add(str(cursor))
-        return list(items.values()), max_pages, True
+        found = list(items.values())
+        add_song_covers(client, found, width)
+        return found, max_pages, True
 
     @staticmethod
     def _detail(client, collection_id: int, choice: dict) -> dict:
