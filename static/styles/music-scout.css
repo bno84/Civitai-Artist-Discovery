@@ -54,6 +54,7 @@
 .ms-thumb.viewed[aria-selected="true"] img { opacity: 1; filter: none; }
 .ms-thumb span { position: absolute; right: 4px; bottom: 2px; font-size: 11px; color: #fff; text-shadow: 0 1px 3px #000; }
 .ms-thumb-missing { background: var(--surface-raised); }
+.ms-thumb-note { display: grid; place-items: center; height: 100%; font-size: 22px; color: var(--muted); }
 .ms-keys { color: var(--muted); font-size: 12px; text-align: center; }
 
 /* Once a queue is chosen, the intro goes and the picker becomes one row of buttons. */

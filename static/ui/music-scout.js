@@ -83,8 +83,10 @@ export function mountMusicScout() {
       showVideoError('This video could not be played. Press → for the next one.');
     });
     // A browser without an HEVC decoder may load the file as sound over a blank picture.
+    // A song has no picture by nature; its cover stays up as the poster.
     video.addEventListener('loadedmetadata', () => {
-      if (video.getAttribute('src') && !video.videoWidth) { fallBack(video); return; }
+      const song = state.items.find(entry => String(entry.id) === video.dataset.itemId)?.kind === 'audio';
+      if (video.getAttribute('src') && !video.videoWidth && !song) { fallBack(video); return; }
       if (resumePosition?.id === video.dataset.itemId) {
         if (Number.isFinite(video.duration) && video.duration > 0) {
           video.currentTime = Math.min(resumePosition.time, video.duration);
@@ -250,18 +252,25 @@ export function mountMusicScout() {
       thumb.type = 'button';
       thumb.className = 'ms-thumb';
       thumb.setAttribute('role', 'option');
-      thumb.title = `${item.username} · ${formatDate(item.createdAt)}`;
+      thumb.title = [item.title, item.username, formatDate(item.createdAt)].filter(Boolean).join(' · ');
       thumb.dataset.index = String(index);
-      const image = document.createElement('img');
-      image.decoding = 'async';
-      image.alt = item.username;
-      image.referrerPolicy = 'no-referrer';
-      image.dataset.src = item.stillUrl;
-      image.thumb = thumb;
-      thumbLoader.observe(image);
       const number = document.createElement('span');
       number.textContent = String(index + 1);
-      thumb.append(image, number);
+      if (item.stillUrl) {
+        const image = document.createElement('img');
+        image.decoding = 'async';
+        image.alt = item.username;
+        image.referrerPolicy = 'no-referrer';
+        image.dataset.src = item.stillUrl;
+        image.thumb = thumb;
+        thumbLoader.observe(image);
+        thumb.append(image);
+      } else {
+        // A song without a cover it may show.
+        thumb.classList.add('ms-thumb-missing');
+        if (item.kind === 'audio') thumb.append(Object.assign(document.createElement('b'), { className: 'ms-thumb-note', textContent: '♪' }));
+      }
+      thumb.append(number);
       thumb.addEventListener('click', () => show(index));
       strip.append(thumb);
     }
@@ -283,7 +292,7 @@ export function mountMusicScout() {
     $('msCreator').textContent = item.username;
     $('msCreator').href = item.profileUrl;
     $('msCivitai').href = item.civitaiUrl;
-    $('msDetail').textContent = [formatDate(item.createdAt), item.source, item.baseModel !== 'Unknown' ? item.baseModel : '']
+    $('msDetail').textContent = [item.title, formatDate(item.createdAt), item.source, item.baseModel !== 'Unknown' ? item.baseModel : '']
       .filter(Boolean).join(' · ');
     renderReactions();
   }
@@ -309,10 +318,13 @@ export function mountMusicScout() {
     state.members.get(key).set(String(id), !!value);
   }
   const collections = () => state.catalog?.collections || [];
-  const membershipKnown = item => collections().every(collection =>
+  // The collections hold videos, and their membership is read for videos alone, so a
+  // song has no collection buttons and nothing to check.
+  const membershipKnown = item => item.kind === 'audio' || collections().every(collection =>
     state.members.get(collection.key)?.has(String(item.id)));
 
   function loadCollectionState(items) {
+    items = items.filter(item => item.kind !== 'audio');
     if (!state.auth.connected || !items.length) return;
     const params = new URLSearchParams();
     for (const item of items) params.append('imageId', String(item.id));
@@ -560,7 +572,8 @@ export function mountMusicScout() {
     total.className = 'total-reactions';
     total.title = mine ? 'Total reactions' : state.auth.connected ? 'Checking your reactions…' : 'Total reactions';
     total.textContent = `Total ${formatCount(REACTIONS.reduce((sum, [name, , key]) => sum + count(name, key), 0))}`;
-    host.replaceChildren(...buttons, total, ...collections().map(collection => collectionButton(collection, item)));
+    const held = item.kind === 'audio' ? [] : collections().map(collection => collectionButton(collection, item));
+    host.replaceChildren(...buttons, total, ...held);
   }
 
   // A click shows at once. Requests for one video go one after another, in click order,

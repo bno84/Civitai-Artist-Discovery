@@ -150,8 +150,68 @@ assert entry["fallbackUrl"] == ("https://image.civitai.com/xG1nkqKTMzGDvpLrqFT7W
 assert entry["stillUrl"].endswith("/key-7.jpeg") and "anim=false" in entry["stillUrl"], entry
 
 
+def song_row(image_id, name, cover=True):
+    return {"id": image_id, "postId": image_id, "type": "audio", "url": f"song-{image_id}",
+            "createdAt": "2026-12-05T04:17:12.903Z", "publishedAt": "2026-12-05T04:18:46.097Z",
+            "user": {"id": image_id, "username": name}, "nsfwLevel": 1, "baseModel": None,
+            "metadata": {"title": f"Track {image_id}", "duration": 87.55},
+            "stats": {"likeCountAllTime": 1, "laughCountAllTime": 2, "commentCountAllTime": 4}}
+
+
+class SongSocial:
+    """The music section: songs, a stray video, and covers read once per page."""
+
+    def __init__(self, covers=None):
+        self.calls = []
+        self.covers = covers
+
+    def query(self, procedure, payload):
+        self.calls.append((procedure, dict(payload)))
+        if procedure == "image.getSongCovers":
+            if isinstance(self.covers, Exception):
+                raise self.covers
+            return [{"songId": 41, "id": 410, "url": "cover-41", "nsfwLevel": 1},
+                    {"songId": 42, "id": 420, "url": "cover-42", "nsfwLevel": 4}]
+        assert procedure == "image.getInfinite", procedure
+        assert payload["types"] == ["audio"] and payload["sort"] == "Newest", payload
+        assert "collectionId" not in payload and payload["browsingLevel"] == 3, payload
+        assert payload["period"] == "AllTime", payload
+        return {"items": [song_row(41, "Singer"), song_row(42, "Bard"), trpc_row(43, "Clip"),
+                          song_row(44, "Hummer")], "nextCursor": None}
+
+
+songs = SongSocial()
+page = MusicScout(FakeArchive({}), social=lambda: songs).page("music-section", 0, 10)
+# Songs only: a video row the listing returns is not served here.
+assert [item["id"] for item in page["items"]] == [41, 42, 44] and page["exhausted"], page
+assert songs.calls[1] == ("image.getSongCovers", {"ids": [41, 42, 44]}), songs.calls
+song = page["items"][0]
+assert song["kind"] == "audio" and song["title"] == "Track 41" and song["duration"] == 87.55, song
+assert song["videoUrl"] == ("https://image.civitai.com/xG1nkqKTMzGDvpLrqFT7WA/song-41/"
+                            "original=true/song-41.mp3") == song["fallbackUrl"], song
+assert song["stillUrl"] == ("https://image.civitai.com/xG1nkqKTMzGDvpLrqFT7WA/cover-41/"
+                            "width=450/cover-41.jpeg"), song
+assert song["stats"] == {"likeCount": 1, "heartCount": 0, "laughCount": 2, "cryCount": 0,
+                         "commentCount": 4, "reactionCount": 3}, song
+assert song["createdAt"] == "2026-12-05T04:18:46.097Z" and song["baseModel"] == "Unknown", song
+# A cover rated above the reader's levels is left out; a song without one keeps playing.
+assert page["items"][1]["stillUrl"] == "" and page["items"][2]["stillUrl"] == "", page["items"]
+# The music section is still in testing: refused covers leave every song coverless.
+page = MusicScout(FakeArchive({}), social=lambda: SongSocial(RuntimeError("No such procedure"))
+                  ).page("music-section", 0, 10)
+assert [item["stillUrl"] for item in page["items"]] == ["", "", ""], page["items"]
+
+
 def signed_out():
     raise PermissionError("Sign in")
+
+
+try:
+    MusicScout(FakeArchive({}), social=signed_out).page("music-section", 0, 10)
+except PermissionError:
+    pass
+else:
+    raise AssertionError("the music section needs a sign-in")
 
 
 try:

@@ -1,7 +1,8 @@
-"""Rapid-fire video queues for finding work with music.
+"""Rapid-fire video and song queues for finding work with music.
 
-Music can only ride on a video, so every queue asks Civitai for ``type=video`` and never
-requests an image row. Queues are built lazily: a page is fetched only when the reader is
+Music rides on a video, or is a song from Civitai's music section. Every video queue asks
+Civitai for ``type=video`` and never requests an image row; the music section queue asks
+for ``types=["audio"]``. Queues are built lazily: a page is fetched only when the reader is
 close to the end of what is already loaded, and everything is held in memory, because a
 queue is a browsing session rather than something worth keeping.
 
@@ -25,6 +26,16 @@ Measured against civitai.red in Oct 2026:
 - A collection in "Recently Added" order is only available from the signed-in tRPC
   ``image.getInfinite``. The public API ignores ``collectionId``: without a sort it serves
   the global most-reacted feed, and with ``sort=Newest`` the global newest feed.
+- Songs (Dec 2026, music section still in testing): ``image.getInfinite`` with
+  ``types=["audio"]`` lists them signed in, with ``metadata.title`` and
+  ``metadata.duration``. The key is the MP3, served like a video original; it has no
+  still, and asking the CDN for one returns the whole MP3. The cover is a separate image,
+  read through ``image.getSongCovers`` for up to 100 songs at once and rated on its own.
+  Read over ``period`` "Year" or "AllTime" it was "temporarily overloaded" (HTTP 503)
+  for hours, every time, while "Day", "Week" and "Month" worked, as did a genre tag or
+  base model filter; unfiltered video reads were fine. Civitai's own music page failed the
+  same way. That is taken to be a problem on Civitai's side, to be fixed there, so the queue
+  reads all time like the site does. A "Month" period is the workaround if it lasts.
 - tRPC rows carry ``metadata.audio``, but it is not reliable: a video marked
   ``audio: false`` had an AAC track in both its original and transcoded files.
 """
@@ -132,6 +143,10 @@ QUEUES = (
      "models": [model["name"] for model in MUSIC_MODELS]},
     {"id": "latest", "name": "Latest videos",
      "description": "Every new video, newest first."},
+    {"id": "music-section", "name": "Music section ♪",
+     "description": "Newest songs from Civitai's music section, which is still in testing. "
+                    "Needs sign-in.",
+     "signIn": True, "songs": True},
     {"id": "music-focus", "name": MUSIC_FOCUS["name"],
      "description": "Your Music Focus collection, most recently added first. Needs sign-in.",
      "signIn": True, "collection": "music-focus"},
@@ -271,6 +286,49 @@ def collection_entry(raw: dict) -> dict | None:
     return video_entry(listing)
 
 
+REACTION_COUNTS = ("likeCount", "heartCount", "laughCount", "cryCount")
+
+
+def song_entry(raw: dict, cover: dict | None = None, mask: int = 0) -> dict | None:
+    """The playback view of one signed-in song row, with its cover as the still.
+
+    A cover outside the reader's levels is left out, like any other still, so the song
+    shows a placeholder instead.
+    """
+    key = str(raw.get("url") or "")
+    if raw.get("type") != "audio" or not key or "/" in key or not isinstance(raw.get("id"), int):
+        return None
+    stats = raw.get("stats") if isinstance(raw.get("stats"), dict) else {}
+    metadata = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {}
+    username = (raw.get("user") or {}).get("username") or "Unknown"
+    quoted = urllib.parse.quote(key)
+    still = ""
+    cover_key = str((cover or {}).get("url") or "")
+    cover_level = (cover or {}).get("nsfwLevel")
+    if cover_key and "/" not in cover_key and isinstance(cover_level, int) \
+            and cover_level & mask and not cover_level & ~mask:
+        quoted_cover = urllib.parse.quote(cover_key)
+        still = f"{CDN_ROOT}/{quoted_cover}/width={STILL_WIDTH}/{quoted_cover}.jpeg"
+    try:
+        duration = float(metadata.get("duration"))
+    except (TypeError, ValueError):
+        duration = None
+    original = f"{CDN_ROOT}/{quoted}/original=true/{quoted}.mp3"
+    counts = {name: int(stats.get(f"{name}AllTime") or 0)
+              for name in (*REACTION_COUNTS, "commentCount")}
+    return {
+        "id": raw["id"], "postId": raw.get("postId"), "kind": "audio",
+        "username": username, "profileUrl": profile_url(username),
+        "createdAt": raw.get("publishedAt") or raw.get("createdAt"),
+        "civitaiUrl": image_url(raw["id"]), "width": None, "height": None,
+        "browsingLevel": raw.get("nsfwLevel"), "baseModel": raw.get("baseModel") or "Unknown",
+        "title": str(metadata.get("title") or "").strip() or None,
+        "duration": duration if duration and 0 < duration < 86400 else None,
+        "stats": {**counts, "reactionCount": sum(counts[name] for name in REACTION_COUNTS)},
+        "stillUrl": still, "videoUrl": original, "fallbackUrl": original,
+    }
+
+
 class Feed:
     """One Civitai listing, paged newest first."""
 
@@ -319,6 +377,44 @@ class CollectionFeed(Feed):
         self.buffer.extend(entry for entry in (collection_entry(raw) for raw in items
                                                if isinstance(raw, dict) and accepted_item(raw))
                            if entry)
+        self.cursor = value.get("nextCursor")
+        self.exhausted = not self.cursor or not items
+
+
+class SongFeed(Feed):
+    """Civitai's music section, newest first, read through the signed-in client."""
+
+    def __init__(self, social, mask: int):
+        super().__init__(None, {})
+        self.social = social
+        self.mask = mask
+
+    def fetch(self) -> None:
+        payload = {"sort": "Newest", "period": "AllTime", "periodMode": "published",
+                   "types": ["audio"], "withMeta": False, "limit": PAGE_SIZE,
+                   "browsingLevel": self.mask}
+        if self.cursor:
+            payload["cursor"] = self.cursor
+        client = self.social()
+        value = client.query("image.getInfinite", payload)
+        value = value if isinstance(value, dict) else {}
+        items = value.get("items") if isinstance(value.get("items"), list) else []
+        songs = [raw for raw in items if isinstance(raw, dict) and raw.get("type") == "audio"
+                 and isinstance(raw.get("id"), int)]
+        covers: dict[int, dict] = {}
+        if songs:
+            # A page is at most 100 songs, the most Civitai reads covers for at once.
+            # Without covers the songs still play, over a placeholder.
+            try:
+                rows = client.query("image.getSongCovers",
+                                    {"ids": [raw["id"] for raw in songs][:100]})
+            except (RuntimeError, OSError, ValueError):
+                rows = []
+            for row in rows if isinstance(rows, list) else []:
+                if isinstance(row, dict) and isinstance(row.get("songId"), int):
+                    covers[row["songId"]] = row
+        self.buffer.extend(entry for entry in (song_entry(raw, covers.get(raw["id"]), self.mask)
+                                               for raw in songs) if entry)
         self.cursor = value.get("nextCursor")
         self.exhausted = not self.cursor or not items
 
@@ -448,6 +544,11 @@ class MusicScout:
             return Queue([Feed(request, {**base, "modelId": model["modelId"]}, model["name"])
                           for model in MUSIC_MODELS], allow=allow)
         queue = QUEUE_BY_ID[queue_id]
+        if queue.get("songs"):
+            if self.social is None:
+                raise PermissionError(f"Sign in to Civitai to load the {queue['name']}")
+            self.social()  # Fail now, not on the first page, when nobody is signed in.
+            return Queue([SongFeed(self.social, mask)], allow=allow)
         if "collection" in queue:
             collection = COLLECTION_BY_KEY[queue["collection"]]
             if self.social is None:

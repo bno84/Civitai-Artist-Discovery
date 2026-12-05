@@ -142,8 +142,8 @@ with patch.object(server, "MUSIC_SCOUT", scout), \
         status, catalog = call("GET", "/api/music/queues")
         assert status == 200, catalog
         assert [queue["id"] for queue in catalog["queues"]] == [
-            "per-creator", "music-models", "latest", "music-focus", "mf-hub", "movies-museum",
-            "museum-hub"], catalog
+            "per-creator", "music-models", "latest", "music-section", "music-focus", "mf-hub",
+            "movies-museum", "museum-hub"], catalog
         assert [collection["key"] for collection in catalog["collections"]] == ["music-focus", "movies-museum"]
 
         status, page = call("GET", "/api/music/queue?queue=latest&limit=10")
