@@ -7,6 +7,10 @@ import { bindDialog } from './dialog.js';
 const PAGE = 20;
 // Ask for the next page while this many videos are still ahead of the reader.
 const PREFETCH_AHEAD = 6;
+// How long an item stays on screen before its reactions are asked for, and the wait after
+// a failed ask.
+const REACTION_DWELL_MS = 100;
+const REACTION_RETRY_MS = 30000;
 const STATE_KEY = 'civitaiMusicScout';
 // A video counts as viewed once it has been the current one this long. Holding → to flick
 // past a run of thumbnails should not mark them all.
@@ -297,11 +301,25 @@ export function mountMusicScout() {
     renderReactions();
   }
 
-  // One request per loaded page answers "have I reacted?" for every video on it.
-  function loadReactionState(items) {
-    if (!state.auth.connected || !items.length) return;
+  // "Have I reacted?" is asked for the item on screen and the next one, once the reader
+  // has stayed on it a moment, one request at a time. Civitai refuses reading many images
+  // at once, and holding → would otherwise ask for every item flicked past.
+  const reactionLoad = { timer: 0, busy: false, pausedUntil: 0 };
+  function wantReactions(delay = REACTION_DWELL_MS) {
+    clearTimeout(reactionLoad.timer);
+    if (!state.auth.connected) return;
+    const wait = Math.max(delay, reactionLoad.pausedUntil - Date.now());
+    reactionLoad.timer = setTimeout(loadReactionState, wait);
+  }
+  function loadReactionState() {
+    if (reactionLoad.busy || !state.auth.connected) return;
+    if (reactionLoad.pausedUntil > Date.now()) { wantReactions(0); return; }
+    const items = [state.items[state.index], state.items[state.index + 1]]
+      .filter(item => item && !state.reacted.has(String(item.id)));
+    if (!items.length) return;
     const params = new URLSearchParams();
     for (const item of items) params.append('imageId', String(item.id));
+    reactionLoad.busy = true;
     api(`/api/reaction-status?${params}`).then(result => {
       for (const [id, value] of Object.entries(result.images || {})) {
         // A click made before this answer arrived is newer than it; keep the click.
@@ -309,8 +327,17 @@ export function mountMusicScout() {
         state.baseline.set(id, new Set(value.reactions || []));
         state.reacted.set(id, new Set(value.reactions || []));
       }
+      if (result.retryAfter) reactionLoad.pausedUntil = Date.now() + result.retryAfter * 1000;
       renderReactions();
-    }).catch(error => console.warn('Music Scout reaction state could not be read', error));
+    }).catch(error => {
+      console.warn('Music Scout reaction state could not be read', error);
+      reactionLoad.pausedUntil = Date.now() + REACTION_RETRY_MS;
+    }).finally(() => {
+      reactionLoad.busy = false;
+      // Whatever is still unknown, including where the reader moved meanwhile.
+      const current = state.items[state.index];
+      if (current && !state.reacted.has(String(current.id))) wantReactions();
+    });
   }
 
   function setMember(key, id, value) {
@@ -552,6 +579,8 @@ export function mountMusicScout() {
       (mine?.has(name) ? 1 : 0) - (base?.has(name) ? 1 : 0));
     const reason = !state.auth.connected ? 'Sign in to see and add your reactions'
       : !state.auth.socialWrite ? 'Civitai did not grant reaction access'
+      : !mine && reactionLoad.pausedUntil > Date.now()
+        ? `Civitai asked to slow down; your reactions load again around ${new Date(reactionLoad.pausedUntil).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
       : !mine ? 'Checking your reactions…' : '';
     const buttons = REACTIONS.map(([name, icon, key]) => {
       const button = document.createElement('button');
@@ -620,8 +649,8 @@ export function mountMusicScout() {
       if (page.building || page.offset !== state.items.length) return;
       state.items.push(...page.items);
       state.exhausted = !!page.exhausted && state.items.length >= page.total;
-      loadReactionState(page.items);
       loadCollectionState(page.items);
+      wantReactions();
     }).finally(() => { if (token === state.token) state.loading = null; });
     return state.loading;
   }
@@ -672,6 +701,7 @@ export function mountMusicScout() {
       markViewedSoon(item);
     }
     renderStrip(); renderMeta();
+    wantReactions();
     topUp().catch(error => message(error.message));
   }
 
@@ -766,8 +796,7 @@ export function mountMusicScout() {
   async function ensureCatalog() {
     api('/api/auth-status').then(auth => {
       state.auth = { connected: !!auth.connected, socialWrite: !!auth.socialWrite };
-      const unknown = state.items.filter(item => !state.reacted.has(String(item.id)));
-      for (let start = 0; start < unknown.length; start += PAGE) loadReactionState(unknown.slice(start, start + PAGE));
+      wantReactions(0);
       const unchecked = state.items.filter(item => !membershipKnown(item));
       for (let start = 0; start < unchecked.length; start += PAGE) loadCollectionState(unchecked.slice(start, start + PAGE));
       renderReactions();
