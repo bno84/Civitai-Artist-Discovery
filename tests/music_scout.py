@@ -393,6 +393,6 @@ with tempfile.TemporaryDirectory() as folder:
 
 print("music scout queues: ok")
 
-# -- the queue description names model families once each, not every model --------------
+# -- the queue description stays generic instead of naming every model ------------------
 from discovery.musicscout import QUEUES
-assert next(q for q in QUEUES if q["id"] == "music-models")["models"] == ["YuE", "ACE-Step", "MiniMax"]
+assert "models" not in next(q for q in QUEUES if q["id"] == "music-models")
