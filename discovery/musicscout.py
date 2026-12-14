@@ -70,15 +70,17 @@ PER_CREATOR_MAX = 50
 
 # Audio generation models and workflows whose attributed videos are likely to carry music.
 # ``modelId`` covers every version, so a new release of the same model needs no change here.
+# ``family`` groups versions, repacks and workflows so the queue description stays short.
 # Each is one more feed, and so one more request when the queue is first filled.
 MUSIC_MODELS = (
-    {"modelId": 2944296, "name": "YuE2 3B", "url": "https://civitai.red/models/2944296"},
-    {"modelId": 2549270, "name": "ACE-Step Audio Gen", "url": "https://civitai.red/models/2549270"},
-    {"modelId": 2855966, "name": "MiniMax Music 3", "url": "https://civitai.red/models/2855966"},
-    {"modelId": 3037323, "name": "YuE2-3B RS-FW 4.0×0.7",
+    {"modelId": 2944296, "family": "YuE", "name": "YuE2 3B", "url": "https://civitai.red/models/2944296"},
+    {"modelId": 2549270, "family": "ACE-Step", "name": "ACE-Step Audio Gen", "url": "https://civitai.red/models/2549270"},
+    {"modelId": 2855966, "family": "MiniMax", "name": "MiniMax Music 3", "url": "https://civitai.red/models/2855966"},
+    {"modelId": 3037323, "family": "YuE", "name": "YuE2-3B RS-FW 4.0×0.7",
      "url": "https://civitai.red/models/3037323"},
-    {"modelId": 3020480, "name": "YuE2 Kit - Song workflow",
+    {"modelId": 3020480, "family": "YuE", "name": "YuE2 Kit - Song workflow",
      "url": "https://civitai.red/models/3020480"},
+    {"modelId": 3083737, "family": "ACE-Step", "name": "ACE Music ComfyUI", "url": "https://civitai.red/models/3083737"},
 )
 
 # The account's own curated collection. Its owner can add a video from any queue.
@@ -140,7 +142,7 @@ QUEUES = (
      "perCreator": True},
     {"id": "music-models", "name": "Music model attributed",
      "description": "Newest videos that credit a music generation model or workflow.",
-     "models": [model["name"] for model in MUSIC_MODELS]},
+     "models": list(dict.fromkeys(model["family"] for model in MUSIC_MODELS))},
     {"id": "latest", "name": "Latest videos",
      "description": "Every new video, newest first."},
     {"id": "music-section", "name": "Music section ♪",
