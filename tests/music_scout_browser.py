@@ -2,11 +2,12 @@
 
 Only static assets are served; every API, video and thumbnail response is a fixture, so
 no app server, account or external connection is involved. Playback itself is not
-exercised: headless Chromium is given no real video, so this covers which file each
+exercised: only the thumbnail fallback gets a decodable frame, so this covers which file each
 player element holds rather than whether it plays.
 """
 import test_safety  # Fail closed before any test network request.
 
+from base64 import b64decode
 from functools import partial
 from http.server import ThreadingHTTPServer
 import json
@@ -39,7 +40,7 @@ def video(index):
 
 
 QUEUE = [video(index) for index in range(1, TOTAL + 1)]
-# Every file here fails to load; only this one has a transcode to fall back to.
+# Only this failed file has a transcode to fall back to.
 QUEUE[1]["fallbackUrl"] = QUEUE[1]["videoUrl"].replace("/transcode=", "/fallback,transcode=")
 
 server = ThreadingHTTPServer(("127.0.0.1", 0), partial(StaticHandler, directory=str(ROOT / "static")))
@@ -53,7 +54,19 @@ def music_routes(route):
     request = route.request
     parsed = urlparse(request.url)
     if parsed.hostname == "image.civitai.com" and parsed.path.startswith("/scout/"):
-        if parsed.path.endswith(".svg"):
+        if "/u7005/" in parsed.path:
+            # One green VP8 frame, including when requested as an image.
+            route.fulfill(content_type="video/webm", body=b64decode(
+                "GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAIDEU2bdLpNu4tTq4QVSalmU6yB"
+                "oU27i1OrhBZUrmtTrIHYTbuMU6uEElTDZ1OsggElTbuMU6uEHFO7a1OsggHt7AEAAAAAAABZAAAAAAAAAAAAAAAA"
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                "AAAAAAAAAAAAAAAVSalmsirXsYMPQkBNgI1MYXZmNjIuMTIuMTAzV0GNTGF2ZjYyLjEyLjEwM0SJiEBEAAAAAAAA"
+                "FlSua8iuAQAAAAAAAD/XgQFzxYgQB5mPQgoLzJyBACK1nIN1bmSIgQCGhVZfVlA4g4EBI+ODhAJiWgDgkLCBILqB"
+                "IJqBAlWwhFW5gQESVMNn/HNzoGPAgGfImkWjh0VOQ09ERVJEh41MYXZmNjIuMTIuMTAzc3PWY8CLY8WIEAeZj0IK"
+                "C8xnyKFFo4dFTkNPREVSRIeUTGF2YzYyLjI4LjEwMyBsaWJ2cHhnyKFFo4hEVVJBVElPTkSHkzAwOjAwOjAwLjA0"
+                "MDAwMDAwMAAfQ7Z1wueBAKO9gQAAgBADAJ0BKiAAIAAARwiFhYiFhIgCAgJ1qgP4A/oCCFkMvQD+/W7z/+K1h1nF"
+                "/4rf/9Nk8VeM/+mLABxTu2uRu4+zgQC3iveBAfGCAabwgQM="))
+        elif parsed.path.endswith(".svg"):
             route.fulfill(content_type="image/svg+xml",
                           body='<svg xmlns="http://www.w3.org/2000/svg" width="96" height="64">'
                                '<rect width="96" height="64" fill="#365e4d"/></svg>')
@@ -153,6 +166,9 @@ try:
         shown, spare = playing(page)
         assert shown == QUEUE[2]["videoUrl"] and spare == QUEUE[3]["videoUrl"], (shown, spare)
         assert page.locator("#msCreator").text_content() == QUEUE[2]["username"]
+
+        page.locator('#msStrip [data-index="4"]:not(.ms-thumb-missing) canvas').wait_for()
+        assert page.locator('#msStrip [data-index="3"] img').evaluate("img => img.naturalWidth > 0")
 
         # Over half a second on screen marks it viewed, once.
         page.wait_for_function("() => document.querySelectorAll('#msStrip .ms-thumb.viewed').length === 3")

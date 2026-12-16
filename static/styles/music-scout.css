@@ -45,13 +45,13 @@
 
 .ms-strip { display: flex; gap: 6px; overflow-x: auto; padding: 4px 2px 8px; scrollbar-width: thin; }
 .ms-thumb { position: relative; flex: none; width: 96px; height: 64px; padding: 0; border: 2px solid transparent; border-radius: var(--radius-sm); background: #000; overflow: hidden; cursor: pointer; }
-.ms-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; opacity: .7; }
-.ms-thumb:hover img, .ms-thumb[aria-selected="true"] img { opacity: 1; }
+.ms-thumb :is(img, canvas) { width: 100%; height: 100%; object-fit: cover; display: block; opacity: .7; }
+.ms-thumb:hover :is(img, canvas), .ms-thumb[aria-selected="true"] :is(img, canvas) { opacity: 1; }
 .ms-thumb[aria-selected="true"] { border-color: var(--accent); }
 /* Already viewed: faded, so the unwatched part of the queue stands out. */
-.ms-thumb.viewed img { opacity: .25; filter: grayscale(.6); }
-.ms-thumb.viewed:hover img { opacity: .6; }
-.ms-thumb.viewed[aria-selected="true"] img { opacity: 1; filter: none; }
+.ms-thumb.viewed :is(img, canvas) { opacity: .25; filter: grayscale(.6); }
+.ms-thumb.viewed:hover :is(img, canvas) { opacity: .6; }
+.ms-thumb.viewed[aria-selected="true"] :is(img, canvas) { opacity: 1; filter: none; }
 .ms-thumb span { position: absolute; right: 4px; bottom: 2px; font-size: 11px; color: #fff; text-shadow: 0 1px 3px #000; }
 .ms-thumb-missing { background: var(--surface-raised); }
 .ms-thumb-note { display: grid; place-items: center; height: 100%; font-size: 22px; color: var(--muted); }

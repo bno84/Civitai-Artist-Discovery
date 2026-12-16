@@ -126,6 +126,59 @@ export function mountMusicScout() {
     }, LOAD_TIMEOUT_MS);
   }
 
+  // Some CDN JPEG URLs redirect to the original MP4. Decode just the first
+  // frame for visible failures, keeping at most two extra decoders alive.
+  const waitingFrames = new Set();
+  const activeFrames = new Map();
+  function loadFrames() {
+    while (state.active && waitingFrames.size && activeFrames.size < 2) {
+      const thumb = waitingFrames.values().next().value;
+      waitingFrames.delete(thumb);
+      if (!thumb.isConnected) continue;
+      const video = document.createElement('video');
+      video.muted = true;
+      video.playsInline = true;
+      video.preload = 'auto';
+      const stop = () => {
+        clearTimeout(timer);
+        video.onloadeddata = video.onerror = null;
+        video.removeAttribute('src');
+        video.load();
+        activeFrames.delete(thumb);
+      };
+      const finish = () => {
+        frameLoader.unobserve(thumb);
+        stop();
+        loadFrames();
+      };
+      const timer = setTimeout(finish, LOAD_TIMEOUT_MS);
+      activeFrames.set(thumb, stop);
+      video.onerror = finish;
+      video.onloadeddata = () => {
+        const canvas = document.createElement('canvas');
+        const scale = 192 / Math.max(video.videoWidth, video.videoHeight);
+        canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+        canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+        canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+        thumb.prepend(canvas);
+        thumb.classList.remove('ms-thumb-missing');
+        finish();
+      };
+      video.src = thumb.dataset.video;
+    }
+  }
+
+  const frameLoader = new IntersectionObserver(entries => {
+    for (const { target, isIntersecting } of entries) {
+      if (isIntersecting) waitingFrames.add(target);
+      else {
+        waitingFrames.delete(target);
+        activeFrames.get(target)?.();
+      }
+    }
+    loadFrames();
+  }, { root: $('msStrip') });
+
   // Thumbnails load as they scroll into the strip, each with the same time limit. Native
   // lazy loading gives no start time to measure that from.
   const thumbLoader = new IntersectionObserver(entries => {
@@ -133,7 +186,13 @@ export function mountMusicScout() {
       if (!entry.isIntersecting) continue;
       const image = entry.target;
       thumbLoader.unobserve(image);
-      const fail = () => { image.remove(); image.thumb?.classList.add('ms-thumb-missing'); };
+      const fail = () => {
+        const thumb = image.parentElement;
+        if (!thumb?.isConnected) return;
+        image.remove();
+        thumb.classList.add('ms-thumb-missing');
+        if (thumb.dataset.video) frameLoader.observe(thumb);
+      };
       const timer = setTimeout(() => {
         if (image.complete && image.naturalWidth) return;
         image.removeAttribute('src');
@@ -266,7 +325,7 @@ export function mountMusicScout() {
         image.alt = item.username;
         image.referrerPolicy = 'no-referrer';
         image.dataset.src = item.stillUrl;
-        image.thumb = thumb;
+        if (item.kind !== 'audio' && item.videoUrl) thumb.dataset.video = item.videoUrl;
         thumbLoader.observe(image);
         thumb.append(image);
       } else {
@@ -732,6 +791,9 @@ export function mountMusicScout() {
     $('musicScout').classList.add('ms-selected');
     release(current); release(spare);
     thumbLoader.disconnect();
+    frameLoader.disconnect();
+    waitingFrames.clear();
+    for (const stop of activeFrames.values()) stop();
     $('msStrip').replaceChildren();
     $('msPlayer').classList.add('hidden');
     remember();
@@ -816,6 +878,10 @@ export function mountMusicScout() {
     if (!state.active) {
       // Leaving the tab silences it and drops both downloads; coming back resumes the
       // video the reader was on.
+      for (const [thumb, stop] of activeFrames) {
+        stop();
+        waitingFrames.add(thumb);
+      }
       clearTimeout(viewedTimer);
       clearTimeout(loadTimer);
       if (current.dataset.itemId && current.currentTime > 0) {
@@ -825,6 +891,7 @@ export function mountMusicScout() {
       return;
     }
     fit();
+    loadFrames();
     ensureCatalog().then(() => {
       if (state.active && state.items.length && !current.getAttribute('src')) show(state.index);
     }).catch(error => message(error.message));
