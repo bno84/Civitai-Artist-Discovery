@@ -23,6 +23,11 @@ CATALOG = MusicScout.catalog()
 TOTAL = 30
 VIEWED = {7001, 7002}
 FOCUS_MEMBER = {7004}
+FOCUS_REVIEW = {7005}
+FOCUS_ID = CATALOG["musicFocus"]["collectionId"]
+COLLECTIONS = [{"id": 555, "name": "Other", "owned": False, "url": "https://civitai.red/collections/555"},
+               {"id": FOCUS_ID, "name": "Music Focus", "owned": True, "url": CATALOG["musicFocus"]["url"]}]
+review_reads = []
 
 
 def video(index):
@@ -77,6 +82,14 @@ def music_routes(route):
     path = parsed.path
     if path == "/api/music/queues":
         data = CATALOG
+    elif path == "/api/collectalytics/collections":
+        data = {"collections": COLLECTIONS}
+    elif path == "/api/collectalytics/collection":
+        collection = next(row for row in COLLECTIONS if row["id"] == int(query["id"][0]))
+        data = {"collection": collection, "items": []}
+    elif path == "/api/collectalytics/review":
+        review_reads.append(query)
+        data = {"items": [], "acceptsSubmissions": True}
     elif path == "/api/music/queue":
         requests["queue"].append(query)
         offset, limit = int(query["offset"][0]), int(query["limit"][0])
@@ -96,9 +109,14 @@ def music_routes(route):
         body = json.loads(request.post_data)
         requests["submit"].append(body)
         data = {"imageId": body["imageId"], "inCollection": False, "submitted": True, "alreadyIn": False}
+    elif path == "/api/music/focus/check":
+        data = {"pendingReview": json.loads(request.post_data)["imageId"] in FOCUS_REVIEW}
     elif path == "/api/music/focus":
         body = json.loads(request.post_data)
         requests["focus"].append(body["imageId"])
+        if body["imageId"] in FOCUS_REVIEW:
+            route.fulfill(json={"pendingReview": True, "commented": False})
+            return
         FOCUS_MEMBER.add(body["imageId"])
         data = {"imageId": body["imageId"], "inCollection": True, "commented": True, "alreadyIn": False}
     elif path == "/api/reaction-status":
@@ -218,6 +236,42 @@ try:
         page.wait_for_function("() => document.querySelector('#msReactions .ms-collection[data-collection=music-focus]')?.title.startsWith('Add to')")
         page.locator('#msReactions .ms-collection[data-collection="music-focus"]').click()
         assert page.locator("#msFocusDialog").evaluate("dialog => dialog.open")
+        page.locator("#msFocusTitle", has_text="Waiting for review").wait_for()
+        assert "Review it in Collectalytics" in page.locator("#msFocusSummary").inner_text()
+        assert not page.locator("#msFocusOpen").is_visible()
+        assert not page.locator("#msFocusConfirm").is_visible()
+        assert not page.locator("#msFocusCopy").is_visible()
+        assert not requests["focus"]
+        page.locator("#msFocusReview").click()
+        page.locator("#caReviewPanel:not(.hidden)").wait_for()
+        page.locator("#caReviewNote", has_text="Nothing is waiting").wait_for()
+        assert page.locator("#caCollection").input_value() == str(FOCUS_ID)
+        assert review_reads[-1] == {"id": [str(FOCUS_ID)], "refresh": ["1"]}
+        assert len(page.context.pages) == 1
+        page.locator("#caCollection").select_option("555")
+        page.locator("#caReviewPanel").wait_for(state="hidden")
+        page.locator("#tabMusicScout").click()
+        FOCUS_REVIEW.clear()
+        focus.click()
+        page.locator("#msFocusConfirm").wait_for()
+        # A submission after opening must switch the same dialog to review.
+        FOCUS_REVIEW.add(7005)
+        page.locator("#msFocusConfirm").click()
+        page.locator("#msFocusTitle", has_text="Waiting for review").wait_for()
+        assert not page.locator("#msFocusConfirm").is_visible()
+        assert 7005 not in FOCUS_MEMBER
+        assert requests["focus"] == [7005]
+        requests["focus"].clear()
+        # Reopening from Scout overrides the other collection selected above.
+        page.locator("#msFocusReview").click()
+        page.locator("#caReviewPanel:not(.hidden)").wait_for()
+        page.locator("#caReviewNote", has_text="Nothing is waiting").wait_for()
+        assert page.locator("#caCollection").input_value() == str(FOCUS_ID)
+        assert len(review_reads) == 2
+        page.locator("#tabMusicScout").click()
+        FOCUS_REVIEW.clear()
+        focus.click()
+        page.locator("#msFocusConfirm").wait_for()
         link = page.locator("#msFocusComment a")
         assert link.get_attribute("href") == "https://civitai.red/collections/17980935?sort=Recently+Added"
         # Arrow keys belong to the dialog while it is open.

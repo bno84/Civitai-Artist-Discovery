@@ -240,6 +240,31 @@ def video_duration(data: dict) -> float | None:
     return seconds if 0 < seconds < 86400 else None
 
 
+def image_waiting_for_review(client, collection_id: int, image_id: int) -> bool:
+    """Check the live queue without fetching submitter details or song artwork."""
+    payload = {"collectionId": collection_id, "statuses": ["REVIEW"], "forReview": True,
+               "reviewSort": "Oldest", "limit": ITEM_PAGE_SIZE, "browsingLevel": ALL_LEVELS}
+    seen = set()
+    for _ in range(MAX_REVIEW_PAGES):
+        page = client.query("collection.getAllCollectionItems", payload.copy())
+        rows = page.get("collectionItems")
+        if not isinstance(rows, list):
+            break
+        for row in rows:
+            if row.get("type", "image") == "image":
+                item_id = int(row["data"]["id"])
+                if item_id == image_id:
+                    return True
+        cursor = page.get("nextCursor")
+        if cursor is None:
+            return False
+        if str(cursor) in seen:
+            break
+        seen.add(str(cursor))
+        payload["cursor"] = cursor
+    raise RuntimeError("Could not check the complete review queue")
+
+
 def item_entry(row: object, width: int = THUMB_WIDTH) -> dict | None:
     """One collection item, reduced to what the statistics and the lookup show."""
     if not isinstance(row, dict) or _int(row.get("id")) is None:

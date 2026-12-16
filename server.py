@@ -35,7 +35,7 @@ from discovery.timemachine import TimeMachine
 from discovery.musicscout import COLLECTION_BY_KEY, COLLECTIONS, MUSIC_FOCUS, HubBuilding, MusicScout
 from discovery.collectalytics import (Collectalytics, CommentedNotAccepted, NotListed,
                                       NotReviewable, NotWaiting, Unavailable, thumb_allowed,
-                                      with_visible_thumbs)
+                                      image_waiting_for_review, with_visible_thumbs)
 from discovery.history import HistoryArchive, RetryBudgetExhausted, parse_day, previous_local_day
 from discovery.selection import GallerySelection, media_type
 from discovery.oauth import (CALLBACK_PORT, OAuthReauthenticationRequired, OAuthSetupError, client_info,
@@ -2617,7 +2617,7 @@ class Handler(BaseHTTPRequestHandler):
                 MUSIC_SCOUT.mark_viewed(image_id)
                 self.json_response({"imageId": image_id, "viewed": True})
                 return
-            if parsed.path == "/api/music/focus":
+            if parsed.path in ("/api/music/focus", "/api/music/focus/check"):
                 # Adding only, always with the owner's default comment. A different
                 # comment, and any removal, is done on Civitai itself.
                 if not music_focus_editable():
@@ -2629,6 +2629,17 @@ class Handler(BaseHTTPRequestHandler):
                 collection = music_focus_collection(client)
                 if collection is None:
                     raise PermissionError("Only the owner of Music Focus can add to it")
+                try:
+                    pending = image_waiting_for_review(client, collection["id"], image_id)
+                except Exception as error:
+                    log_internal_error("Music Focus review check", error)
+                    self.json_response({"error": "Could not check the Music Focus review queue. "
+                                        "No comment was posted. Try again later."}, 502)
+                    return
+                if pending or parsed.path == "/api/music/focus/check":
+                    self.json_response({"imageId": image_id, "pendingReview": pending,
+                                        "commented": False})
+                    return
                 held = client.image_collection_ids([image_id]).get(image_id) or set()
                 if collection["id"] in held:
                     MUSIC_SCOUT.mark_member(MUSIC_FOCUS["collectionId"], image_id)

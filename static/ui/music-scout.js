@@ -449,7 +449,7 @@ export function mountMusicScout() {
     button.setAttribute('aria-label', inside ? `In ${name}` : pending ? `Submitted to ${name}` : `Not in ${name}`);
     const readOnly = !state.auth.connected ? `Sign in to see what is in ${name}`
       : !known ? `Checking ${name}…`
-      : pending ? `Submitted to ${name}, waiting for ${collection.curator || 'the curator'}’s review`
+      : pending && !addable ? `Submitted to ${name}, waiting for ${collection.curator || 'the curator'}’s review`
       : submittable ? (inside ? `In ${name}` : '')
       : !addable ? (inside ? `In ${name}` : `Not in ${name}`) : '';
     if (readOnly) {
@@ -501,17 +501,51 @@ export function mountMusicScout() {
 
   for (const id of ['msCreator', 'msCivitai']) $(id).addEventListener('click', () => current.pause());
 
-  function openAdd(item) {
-    addTarget = item;
-    $('msFocusSummary').textContent = `Either post the default comment on ${item.username}’s video and add it to ${state.catalog.musicFocus.name}, or open it on Civitai to do both yourself.`;
-    // The app's own markup, shown exactly as it will be posted, link and all.
-    $('msFocusComment').innerHTML = state.catalog.musicFocus.commentHtml || '';
-    $('msFocusOpen').href = item.civitaiUrl;
+  function showReviewNotice() {
+    addTarget = null;
     $('msFocusError').classList.add('hidden');
-    $('msFocusConfirm').disabled = false;
-    $('msFocusCopy').textContent = 'Copy comment';
+    $('msFocusTitle').textContent = 'Waiting for review';
+    $('msFocusSummary').textContent = 'This video is already in the Music Focus review queue. Review it in Collectalytics instead of adding it from Scout.';
+    for (const element of addDialog.querySelectorAll('.ms-focus-comment, .ms-focus-note, #msFocusConfirm, #msFocusOpen')) {
+      element.classList.add('hidden');
+    }
+    $('msFocusReview').classList.remove('hidden');
+    $('msFocusReview').focus();
+  }
+
+  $('msFocusReview').addEventListener('click', () => {
+    resumeAfterDialog = false;
+    addDialog.close();
+    window.CivitaiCollectalytics.openReview(state.catalog.musicFocus.collectionId);
+    $('tabCollectalytics').click();
+  });
+
+  async function openAdd(item) {
+    const target = { item };
+    addTarget = target;
+    $('msFocusReview').classList.add('hidden');
+    $('msFocusTitle').textContent = 'Add to Music Focus?';
+    $('msFocusSummary').textContent = 'Checking the Music Focus review queue…';
+    $('msFocusError').classList.add('hidden');
+    $('msFocusConfirm').disabled = true;
+    const actions = addDialog.querySelectorAll('.ms-focus-comment, .ms-focus-note, #msFocusConfirm, #msFocusOpen');
+    for (const element of actions) element.classList.add('hidden');
     pauseForDialog();
     addDialog.showModal();
+    try {
+      const result = await api('/api/music/focus/check', { method: 'POST', body: JSON.stringify({ imageId: item.id }) });
+      if (target !== addTarget || !addDialog.open) return;
+      if (result.pendingReview) return showReviewNotice();
+    } catch (error) {
+      if (target === addTarget) $('msFocusSummary').textContent = error.message;
+      return;
+    }
+    $('msFocusSummary').textContent = `Either post the default comment on ${item.username}’s video and add it to ${state.catalog.musicFocus.name}, or open it on Civitai to do both yourself.`;
+    $('msFocusComment').innerHTML = state.catalog.musicFocus.commentHtml || '';
+    $('msFocusOpen').href = item.civitaiUrl;
+    $('msFocusConfirm').disabled = false;
+    $('msFocusCopy').textContent = 'Copy comment';
+    for (const element of actions) element.classList.remove('hidden');
     $('msFocusConfirm').focus();
   }
 
@@ -602,7 +636,8 @@ export function mountMusicScout() {
   });
 
   $('msFocusConfirm').addEventListener('click', async () => {
-    const item = addTarget;
+    const target = addTarget;
+    const item = target?.item;
     if (!item) return;
     const id = String(item.id);
     state.focusing.add(id);
@@ -610,11 +645,17 @@ export function mountMusicScout() {
     renderReactions();
     try {
       const result = await api('/api/music/focus', { method: 'POST', body: JSON.stringify({ imageId: item.id }) });
+      if (result.pendingReview) {
+        if (target === addTarget && addDialog.open) showReviewNotice();
+        return;
+      }
       setMember(state.catalog.musicFocus.key, id, result.inCollection);
+      if (target !== addTarget) return;
       addDialog.close();
       message(result.alreadyIn ? 'That video was already in Music Focus; no comment was posted.'
         : result.inCollection ? '' : 'The comment was posted, but Civitai does not list the video in Music Focus yet.');
     } catch (error) {
+      if (target !== addTarget) return;
       $('msFocusError').textContent = error.message;
       $('msFocusError').classList.remove('hidden');
       // A failure after the comment was posted must not invite a second comment.

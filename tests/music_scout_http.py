@@ -52,8 +52,18 @@ class FakeClient:
     fail_comment = False
     # The reader's own submissions to Movies Museum, which Civitai lists as REVIEW.
     museum_pending = set()
+    review = set()
 
     def query(self, procedure, payload):
+        if procedure == "collection.getAllCollectionItems":
+            assert payload["collectionId"] == FOCUS and payload["statuses"] == ["REVIEW"]
+            assert payload["forReview"]
+            if FakeClient.review is None:
+                return {}
+            if "cursor" not in payload:
+                return {"collectionItems": [], "nextCursor": "next"}
+            return {"collectionItems": [{"type": "image", "data": {"id": value}}
+                                        for value in FakeClient.review]}
         if procedure == "image.getInfinite" and "ids" in payload:
             # The reaction state: the reader's own reactions per listed image.
             return {"items": [self._image(value) for value in payload["ids"]], "nextCursor": None}
@@ -245,6 +255,22 @@ with patch.object(server, "MUSIC_SCOUT", scout), \
         status, answer = call("POST", "/api/music/submit", {"imageId": 803, "collection": "movies-museum"})
         assert status == 403 and "Sign in" in answer["error"], answer
         signed_in["value"] = True
+
+        # A submission can arrive between opening the dialog and confirming.
+        FakeClient.calls = []
+        status, check = call("POST", "/api/music/focus/check", {"imageId": 801})
+        assert status == 200 and not check["pendingReview"]
+        FakeClient.review = {801, 803}
+        FakeClient.held = {803: {FOCUS}}
+        for path in ("/api/music/focus/check", "/api/music/focus"):
+            for value in (801, 803):
+                status, check = call("POST", path, {"imageId": value})
+                assert status == 200 and check["pendingReview"] and not check["commented"]
+            FakeClient.review = None
+            assert call("POST", path, {"imageId": 801})[0] == 502
+            FakeClient.review = {801, 803}
+        assert FakeClient.calls == []
+        FakeClient.review = set()
 
         # Already in: nothing is posted.
         FakeClient.held = {803: {FOCUS}}

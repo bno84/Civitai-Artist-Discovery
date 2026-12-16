@@ -310,7 +310,7 @@ export function mountCollectalytics() {
         return;
       }
       const keep = collections.find(item => item.id === state.selected);
-      await open(keep ? keep.id : collections[0].id, false);
+      await open(state.reviewTarget ?? keep?.id ?? collections[0].id, false);
     } catch (error) {
       if (epoch !== state.epoch) return;
       state.collections = null;
@@ -341,6 +341,14 @@ export function mountCollectalytics() {
 
   async function open(id, refresh) {
     const token = ++state.loading;
+    const reviewRequested = state.reviewTarget === id;
+    state.reviewTarget = null;
+    if (reviewRequested && !state.collections.some(item => item.id === id && item.owned)) {
+      $('caBody').classList.add('hidden');
+      $('caRefresh').disabled = false;
+      message('Music Focus is unavailable for review on this account.', true);
+      return;
+    }
     if (state.creatorTarget?.collectionId !== id) state.creatorTarget = null;
     state.selected = id;
     state.submitterId = null;
@@ -364,7 +372,7 @@ export function mountCollectalytics() {
       message(`${number(report.items.length)} accepted items read ${Number.isNaN(fetched.getTime()) ? '' : `at ${fetched.toLocaleTimeString(undefined, { timeStyle: 'short' })}`}.` +
         (report.truncated ? ' This collection is larger than the app reads at once, so only the most recently added items are counted.' : ''));
       render();
-      loadReview(token, report.collection, refresh);
+      loadReview(token, report.collection, refresh || reviewRequested);
       loadInsights(token, report.collection, refresh);
     } catch (error) {
       if (token !== state.loading) return;
@@ -1463,6 +1471,7 @@ export function mountCollectalytics() {
     if (account === state.account) return;
     state.account = account;
     state.creatorTarget = null;
+    state.reviewTarget = null;
     state.epoch++;
     state.collections = null;
     state.report = null;
@@ -1496,7 +1505,16 @@ export function mountCollectalytics() {
   });
 
   return {
+    openReview(collectionId) {
+      state.creatorTarget = null;
+      state.reviewTarget = collectionId;
+      state.selected = collectionId;
+      state.stale = false;
+      $('caBody').classList.add('hidden');
+      if (state.collections) open(collectionId, false);
+    },
     openCreator(collectionId, username) {
+      state.reviewTarget = null;
       state.selected = collectionId;
       state.creatorTarget = { collectionId, username };
       state.stale = false;
